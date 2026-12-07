@@ -336,7 +336,7 @@ let geocodeQueue = [];
 let isGeocodingQueueRunning = false;
 let lastGeocodeTimestamp = 0;
 const memoryGeoCache = new Map();
-const GEO_CACHE_PREFIX = "tripmate_geo_v2_";
+const GEO_CACHE_PREFIX = "tripmate_geo_v4_";
 const NOMINATIM_MIN_INTERVAL_MS = 1100;
 
 function escapeHtml(str) {
@@ -373,11 +373,62 @@ const GENERIC_LANDMARK_EXCLUSIONS = new Set([
   "activities", "transit", "accommodation", "accommodations", "transport", "transportation",
   "food", "dining", "shopping", "meals", "lunch", "dinner", "breakfast", "snacks",
   "overview", "trip summary", "estimated budget", "budget summary", "final recommendations",
-  "practical tips", "notes", "note", "tips"
+  "practical tips", "notes", "note", "tips",
+  "ruins", "walls", "staircase", "cliffs", "souvenirs", "stall", "common area",
+  "pad thai", "khao soi", "roti", "boat noodles", "mango sticky rice", "satay", "seafood",
+  "airport bus", "airport shuttle", "ferris wheel", "night market", "khantoke", "khantoke dinner"
 ]);
 
 function normalizeUnicodeSpaces(str) {
-  return String(str || "").replace(/[\u00a0\u202f\u2007\u2009\u200a]/g, " ");
+  return String(str || "")
+    .replace(/[\u00a0\u202f\u2007\u2009\u200a]/g, " ")
+    .replace(/[\u2010\u2011\u2012\u2013\u2014]/g, "-")
+    .replace(/[\u2018\u2019]/g, "'");
+}
+
+function isNonPlaceActivityOrService(text) {
+  if (!text) return true;
+  const raw = normalizeUnicodeSpaces(text).trim();
+  if (!raw) return true;
+
+  // Reject purely lowercase phrases (e.g., "khao soi", "roti", "jet-ski", "airport bus")
+  if (!/[A-Z]/.test(raw)) {
+    return true;
+  }
+
+  // Reject airlines, flight carriers, and flight numbers
+  if (/\b(?:airasia|thai\s+airasia|lion\s+air|thai\s+lion\s+air|thai\s+smile|nok\s+air|bangkok\s+airways|vietjet|scoot|jetstar|indigo|spicejet|vistara|emirates|qatar\s+airways|singapore\s+airlines|cathay\s+pacific|malaysia\s+airlines|biman|us-bangla|air\s+india|etihad|flydubai|airlines?|airways)\b/i.test(raw)) {
+    return true;
+  }
+  if (/\bflight\s+[A-Z]{1,3}\s*\d{2,4}\b/i.test(raw)) {
+    return true;
+  }
+
+  // Reject transit services / vehicles when not naming a physical station, terminal, or pier
+  const hasPhysicalTransitHub = /\b(?:station|terminal|pier)\b/i.test(raw);
+  if (/^(?:(?:private|shared|hotel)\s+)?airport\s+(?:shuttle|transfer|taxi|cab|van)\b/i.test(raw) ||
+      /\bshuttle\s+(?:bus|service|transfer|van)\b/i.test(raw)) {
+    return true;
+  }
+  if (!hasPhysicalTransitHub && /\b(?:airport\s+(?:shuttle|bus|transfer|taxi|cab|van|rail\s+link|link|express)|shuttle\s+(?:bus|service|transfer|van)|(?:private|shared|hotel)\s+(?:airport\s+)?(?:shuttle|transfer|van|car|taxi)|local\s+bus|public\s+bus|city\s+bus|night\s+bus|tuk[- ]?tuk|songthaew|grab\s*(?:car|taxi|ride|bike)?|taxi\s+ride|cab\s+ride|(?:jet[- ]?ski|scooter|motorbike|bicycle|bike|car)\s+rental)\b/i.test(raw)) {
+    return true;
+  }
+  if (/^(?:shuttle|bus|minivan|van|taxi|cab|tuk[- ]?tuk|songthaew|grab|ferry|speedboat|longtail\s+boat|boat|train|flight|bicycle|bike|scooter|motorbike|tram|metro|subway)\b/i.test(raw) &&
+      !/\b(?:station|airport|pier|terminal)\b/i.test(raw)) {
+    return true;
+  }
+
+  // Reject generic tour packages / excursions without a specific venue
+  if (/\b(?:half[- ]?day|full[- ]?day|day[- ]?trip|island[- ]?hopping|guided\s+tour|boat\s+tour|walking\s+tour|food\s+tour|city\s+tour|day\s+tour|tour\s+package|(?:boat|island|snorkeling|sightseeing|cultural)\s+excursion)\b/i.test(raw) || /\b(?:tour|excursion)$/i.test(raw)) {
+    return true;
+  }
+
+  // Reject non-place activities & generic cultural/dining experiences without a specific venue
+  if (/\b(?:jet[- ]?ski(?:s|ing)?(?:\s+(?:activity|activities|ride|rides|rental|rentals))?|parasailing|snorkeling|snorkelling|scuba\s+diving|kayaking|ziplining|water\s*sports?|banana\s+boat|paddle\s*board(?:ing)?|wakeboarding|cooking\s+class|khantoke|kantoke|cultural\s+show|dinner\s+show|dinner\s*&\s*(?:cultural\s+|dance\s+)?show|cabaret\s+show|fire\s+show|dinner\s+cruise|sunset\s+cruise|thai\s+massage|foot\s+massage|muay\s+thai\s+(?:show|match|fight|class)|night\s+vibe|street\s+performances|sunset\s+views|city\s+lights|common\s+area|street[- ]?food|food\s+stall|market\s+stall|thai\s+set\s+menu)\b/i.test(raw)) {
+    return true;
+  }
+
+  return false;
 }
 
 function isPriceOrNumericNoise(text) {
@@ -436,6 +487,7 @@ function isGenericNoise(text) {
   if (low.length < 3) return true;
   if (GENERIC_LANDMARK_EXCLUSIONS.has(low)) return true;
   if (isPriceOrNumericNoise(text)) return true;
+  if (isNonPlaceActivityOrService(text)) return true;
 
   const genericPatterns = [
     "breakfast at hotel", "return to hotel", "back to hotel", "check in at hotel",
@@ -445,6 +497,82 @@ function isGenericNoise(text) {
     "souvenir shopping", "beach hopping"
   ];
   return genericPatterns.some((pattern) => low.includes(pattern));
+}
+
+function resolvePhysicalPlacePhrase(text) {
+  let out = normalizeUnicodeSpaces(text).trim();
+
+  // Strip airport IATA code suffixes (including unbalanced "(BKK" after trailing ")" trim)
+  out = out.replace(/\s*\([A-Z]{3}\)?$/i, "").trim();
+
+  // Extract a specific venue from activity/meal/experience descriptions (e.g.,
+  // "Khantoke dinner & cultural show at Old Chiang Mai Cultural Center",
+  // "Lunch at Chatuchak Food Court", "Check-in at Patong Backpackers Hostel")
+  const venuePrefixMatch = out.match(
+    /^(?:khantoke\s+dinner(?:\s*&\s*(?:cultural\s+|dance\s+)?show)?|cultural\s+show|dinner\s+show|cooking\s+class|(?:jet[- ]?ski(?:s|ing)?|parasailing|snorkeling|snorkelling|kayaking)(?:\s+(?:activit(?:y|ies)|rides?|rentals?))?|lunch|dinner|breakfast|brunch|coffee|drinks|check[- ]?in|overnight(?:\s+stay)?|stay)\s+(?:at|in)\s+(.+)$/i
+  );
+  if (venuePrefixMatch) {
+    out = venuePrefixMatch[1].trim();
+  }
+
+  // Extract physical station/pier/airport from transport phrases like "train from Hua Lamphong"
+  const trainMatch =
+    out.match(/^(?:(?:take|catch|board)\s+(?:the\s+|an?\s+)?)?(?:(?:morning|afternoon|evening|overnight|sleeper|express|local|direct|early)\s+)?(?:train|rail|express)\s+(?:from|at|via)\s+(.+?)(?:\s+to\s+.+)?$/i) ||
+    out.match(/^(?:(?:take|catch|board)\s+(?:the\s+|an?\s+)?)?(?:(?:morning|afternoon|evening|overnight|sleeper|express|local|direct|early)\s+)?(?:train|rail|express)\s+to\s+(.+)$/i);
+  if (trainMatch) {
+    const stationName = trainMatch[1].trim();
+    if (!/\b(?:station|terminal)\b/i.test(stationName)) {
+      out = `${stationName} Railway Station`;
+    } else {
+      out = stationName;
+    }
+  } else {
+    const ferryMatch = out.match(/^(?:(?:take|catch|board)\s+(?:the\s+|an?\s+)?)?(?:ferry|boat|longtail\s+boat)\s+(?:from|to|at|via)\s+(.+?)(?:\s+to\s+.+)?$/i);
+    if (ferryMatch) {
+      const pierName = ferryMatch[1].trim();
+      out = /\bpier\b/i.test(pierName) ? pierName : `${pierName} Pier`;
+    } else {
+      const transitMatch = out.match(/^(?:bus|shuttle|flight|bts|mrt|depart|arrive)\s+(?:from|to|at|via)\s+(.+?)(?:\s+to\s+.+)?$/i);
+      if (transitMatch) {
+        out = transitMatch[1].trim();
+      }
+    }
+  }
+
+  // Strip IATA suffixes again in case transit extraction exposed one (e.g., "flight from Don Mueang (DMK)")
+  out = out.replace(/\s*\([A-Z]{3}\)?$/i, "").trim();
+
+  // Resolve well-known bare airport names
+  if (/^(?:suvarnabhumi|don\s+mueang|changi|narita|haneda|heathrow|gatwick|schiphol|charles\s+de\s+gaulle)$/i.test(out)) {
+    out = `${out} Airport`;
+  }
+
+  // Normalize possessive venue references (e.g., "Chatuchak's food court" -> "Chatuchak Food Court")
+  out = out.replace(/['’]s\s+(food\s+court|market|bazaar|beach|temple|park|pier|station)\b/gi, (_, noun) => {
+    const titled = noun.replace(/\b\w/g, (ch) => ch.toUpperCase());
+    return ` ${titled}`;
+  });
+  out = out.replace(/['’]s$/i, "").trim();
+
+  return out;
+}
+
+function extractNameAndArea(rawText, fallbackArea = "") {
+  let cleanName = String(rawText || "").trim();
+  let area = "";
+
+  const parenMatch = cleanName.match(/^(.*?)\s*\(([^)]+)\)\s*$/);
+  if (parenMatch) {
+    cleanName = parenMatch[1].trim();
+    const parenArea = parenMatch[2].trim();
+    if (parenArea && !/^[A-Z]{3}$/.test(parenArea) && !isGenericNoise(parenArea) && !isPriceOrNumericNoise(parenArea)) {
+      area = parenArea;
+    }
+  } else if (fallbackArea && !isGenericNoise(fallbackArea) && !isPriceOrNumericNoise(fallbackArea)) {
+    area = String(fallbackArea).trim();
+  }
+
+  return { rawName: cleanName, area: area };
 }
 
 function cleanLandmarkName(raw) {
@@ -459,6 +587,8 @@ function cleanLandmarkName(raw) {
   text = text.replace(/^the\s+/, "");
   text = text.replace(/^[*_~`#\s•–—-]+|[*_~`#\s•–—-]+$/g, "");
   text = text.replace(/[.,;:'"()\[\]{}]+$/g, "").trim();
+
+  text = resolvePhysicalPlacePhrase(text);
 
   if (text.length < 3) return null;
   if (isGenericNoise(text)) return null;
@@ -480,17 +610,17 @@ function classifyLocation(name, activityContext = "") {
   }
 
   // 2. Restaurants, cafes, nightlife, clubs
-  if (["restaurant", "café", "cafe", "wharf", "diner", "bistro", "bar", "club", "pub", "lounge", "shack", "thalassa", "mambo", "curlies", "britto", "taverna"].some(k => nLow.includes(k))) {
+  if (["restaurant", "café", "cafe", "food court", "food hall", "vegetarian house", "tea house", "coffee house", "noodle house", "eatery", "kitchen", "wharf", "diner", "bistro", "bar", "club", "pub", "lounge", "shack", "thalassa", "mambo", "curlies", "britto", "taverna"].some(k => nLow.includes(k))) {
     return "restaurant";
   }
 
   // 3. Hotels & accommodations
-  if (["hotel", "resort", "spa", "inn", "suites", "stay", "villa"].some(k => nLow.includes(k))) {
+  if (["hotel", "hostel", "guesthouse", "guest house", "lodge", "homestay", "bungalow", "resort", "spa", "inn", "suites", "stay", "villa"].some(k => nLow.includes(k))) {
     return "hotel";
   }
 
-  // 4. Attractions, beaches, forts, landmarks
-  if (["beach", "fort", "temple", "church", "cathedral", "falls", "island", "sanctuary", "viewpoint", "museum", "park", "caves", "lighthouse", "point", "cliff"].some(k => nLow.includes(k))) {
+  // 4. Attractions, beaches, forts, landmarks, transit hubs
+  if (["beach", "fort", "temple", "church", "cathedral", "falls", "island", "sanctuary", "viewpoint", "museum", "park", "caves", "lighthouse", "point", "cliff", "cape", "gate", "monument", "palace", "road", "soi", "station", "airport", "pier", "terminal"].some(k => nLow.includes(k)) || /^wat\s+/i.test(nLow)) {
     return "attraction";
   }
 
@@ -501,14 +631,14 @@ function classifyLocation(name, activityContext = "") {
   if (["dining", "lunch", "dinner", "food", "cuisine", "drinks", "nightlife"].some(k => cLow.includes(k))) {
     return "restaurant";
   }
-  if (["hotel", "resort"].some(k => cLow.includes(k))) {
+  if (["hotel", "hostel", "resort"].some(k => cLow.includes(k))) {
     return "hotel";
   }
 
   return "attraction";
 }
 
-function splitLocationsFromActivity(rawActivity, locationDetails = "") {
+function splitLocationsFromActivity(rawActivity, locationDetails = "", dayInfo = null, previousDayCity = "") {
   let text = String(rawActivity || "").trim();
 
   // Strip leading time prefixes (e.g., "09:00 AM - " or "11:30 AM: ")
@@ -523,34 +653,31 @@ function splitLocationsFromActivity(rawActivity, locationDetails = "") {
 
   const rawChunks = text.split("|SEP|").map(c => c.trim()).filter(c => c.length > 0);
   const items = [];
+  const fullContext = `${rawActivity} ${locationDetails}`;
+  let searchFrom = 0;
 
   rawChunks.forEach(chunk => {
-    let cleanName = chunk;
-    let area = "";
-
-    // Check parenthetical area like "Fisherman's Wharf (Calangute)" or "Thalassa (Baga)"
-    // Ignore parenthetical price/cost/time notes (e.g., "Wat Pho (Entry ~300 THB)")
-    const parenMatch = chunk.match(/^(.*?)\s*\(([^)]+)\)\s*$/);
-    if (parenMatch) {
-      cleanName = parenMatch[1].trim();
-      const parenArea = parenMatch[2].trim();
-      if (parenArea && !isGenericNoise(parenArea) && !isPriceOrNumericNoise(parenArea)) {
-        area = parenArea;
-      }
-    } else if (locationDetails && !isGenericNoise(locationDetails) && !isPriceOrNumericNoise(locationDetails)) {
-      area = String(locationDetails).trim();
+    const chunkOffset = Math.max(0, fullContext.indexOf(chunk, searchFrom));
+    if (chunkOffset >= searchFrom) {
+      searchFrom = chunkOffset + chunk.length;
     }
 
-    cleanName = cleanLandmarkName(cleanName);
+    const extracted = extractNameAndArea(chunk, locationDetails);
+    const area = extracted.area;
+    const cleanName = cleanLandmarkName(extracted.rawName);
     if (!cleanName || isGenericNoise(cleanName)) {
       return;
     }
 
-    const category = classifyLocation(cleanName, `${rawActivity} ${locationDetails}`);
+    const category = classifyLocation(cleanName, fullContext);
+    const chunkDayRegion = dayInfo
+      ? resolveLineRegionForOffset(fullContext, chunkOffset, dayInfo, previousDayCity)
+      : "";
 
     items.push({
       name: cleanName,
       area: area,
+      dayRegion: chunkDayRegion,
       category: category,
       rawActivity: rawActivity,
       locationDetails: locationDetails
@@ -563,6 +690,8 @@ function splitLocationsFromActivity(rawActivity, locationDetails = "") {
 function parseMarkdownTables(text) {
   const lines = String(text || "").split("\n");
   let currentDay = 1;
+  let previousDayCity = "";
+  let currentDayInfo = { originCity: "", dayCity: "", returnCity: "" };
   const tableRows = [];
 
   let inTable = false;
@@ -579,6 +708,12 @@ function parseMarkdownTables(text) {
     const dayHeaderMatch = line.match(/#{1,4}\s*Day\s*(\d+)[:\s–—-]*(.*)/i);
     if (dayHeaderMatch) {
       currentDay = parseInt(dayHeaderMatch[1], 10);
+      currentDayInfo = parseDayHeadingRegion(line, previousDayCity);
+      if (currentDayInfo.returnCity) {
+        previousDayCity = currentDayInfo.returnCity;
+      } else if (currentDayInfo.dayCity) {
+        previousDayCity = currentDayInfo.dayCity;
+      }
       inTable = false;
       continue;
     }
@@ -643,12 +778,21 @@ function parseMarkdownTables(text) {
         const activityText = (actCol >= 0 && cells[actCol]) ? cells[actCol] : (cells[1] || cells[0]);
         const locationDetails = (locCol >= 0 && cells[locCol]) ? cells[locCol] : "";
         const timeText = (timeCol >= 0 && cells[timeCol]) ? cells[timeCol] : "";
+        const rowDayRegion = resolveLineRegionForOffset(
+          `${activityText} ${locationDetails}`,
+          0,
+          currentDayInfo,
+          previousDayCity
+        );
 
         tableRows.push({
           day: rowDay,
           activity: activityText,
           locationDetails: locationDetails,
-          time: timeText
+          time: timeText,
+          dayRegion: rowDayRegion,
+          dayInfo: { ...currentDayInfo },
+          previousDayCity: previousDayCity
         });
       }
     } else {
@@ -686,12 +830,171 @@ function normalizeDestination(rawDest) {
   return dest;
 }
 
+function extractHeadingCityName(segment, preferredCity = "") {
+  if (!segment) return "";
+  let cleaned = normalizeUnicodeSpaces(segment)
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/['’]s\b/g, "")
+    .trim();
+
+  const stopWords = new Set([
+    "day", "arrival", "departure", "highlights", "highlight", "culture", "cultural",
+    "markets", "market", "nature", "city", "intro", "introduction", "trip", "day-trip",
+    "escape", "island", "islands", "north", "south", "east", "west", "central",
+    "beach", "beaches", "exploration", "explore", "first", "impressions", "final", "last",
+    "and", "the", "in", "at", "for", "with", "by", "from", "to", "of", "on", "back",
+    "taste", "classic", "modern", "architecture", "bay", "area", "history",
+    "nightlife", "relaxation", "traditional", "shopping", "pop", "food", "capital",
+    "tour", "tours", "summary", "overview", "stay", "guide", "route", "transfer",
+    "leisure", "leisurely", "adventure", "sightseeing", "budget", "local", "experiences", "gems",
+    "temples", "temple", "palaces", "palace", "riverside", "waterfront", "street",
+    "mountain", "mountains", "hills", "old", "town", "ancient", "ruins", "heritage",
+    "scenic", "morning", "afternoon", "evening", "flight", "train", "ferry", "boat",
+    "full", "half", "free", "return", "returning", "welcome", "farewell", "iconic",
+    "hidden", "culinary", "trail", "coastal", "safari", "jungle", "waterfall",
+    "waterfalls", "sanctuary", "night", "bazaar", "floating", "grand", "royal", "fly",
+    "excursion", "excursions", "outing", "getaway", "journey", "weekend", "visit", "visiting",
+    "discovering", "exploring", "spending", "relaxing", "shopping", "dining",
+    "arriving", "departing", "checking", "getting", "around", "hopping", "relax",
+    "airport", "station", "pier", "terminal"
+  ]);
+
+  const parts = cleaned.split(/[–—\-:|,&/]+/).map((p) => p.trim()).filter(Boolean);
+  const candidates = [];
+  for (const part of parts) {
+    const words = part.split(/\s+/).filter((w) => {
+      const low = w.toLowerCase().replace(/[^a-z-]/g, "");
+      return low && !stopWords.has(low) && /^[A-Z]/.test(w);
+    });
+    if (words.length > 0) {
+      candidates.push(words.slice(0, 3).join(" ").trim());
+    }
+  }
+  if (candidates.length === 0) return "";
+  if (preferredCity) {
+    const prefMatch = candidates.find((c) => c.toLowerCase() === preferredCity.toLowerCase());
+    if (prefMatch) return prefMatch;
+  }
+  const hubCityRegex = /^(?:Bangkok|Chiang Mai|Phuket|Ayutthaya|Krabi|Pattaya|Koh Samui|Chiang Rai|Sukhothai|Kanchanaburi|Hua Hin|Tokyo|Kyoto|Osaka|Paris|Dubai|Goa|Singapore|London|New York)$/i;
+  const hubMatch = candidates.find((c) => hubCityRegex.test(c));
+  if (hubMatch) return hubMatch;
+  return candidates[0];
+}
+
+function parseDayHeadingRegion(headingLine, previousDayCity) {
+  let heading = normalizeUnicodeSpaces(headingLine || "")
+    .replace(/^#{1,4}\s*Day\s*\d+[:\s–—-]*/i, "")
+    .trim();
+
+  // Handle "Ayutthaya Day Trip & Return to Bangkok" so the main day city is Ayutthaya, not Bangkok
+  const returnSuffixMatch = heading.match(/^(.+?)\s*(?:,|&|\band\b)\s*return(?:ing)?\s+to\s+(.+)$/i);
+  if (returnSuffixMatch) {
+    const mainCity = extractHeadingCityName(returnSuffixMatch[1]);
+    const returnCity = extractHeadingCityName(returnSuffixMatch[2]);
+    return {
+      originCity: previousDayCity || "",
+      dayCity: mainCity || previousDayCity || "",
+      returnCity: returnCity || ""
+    };
+  }
+
+  const arrowMatch = heading.match(/^(.+?)\s*(?:→|->|-->|⇒|&rarr;|\bto\b)\s*(.+)$/i);
+  if (arrowMatch) {
+    const originCity = extractHeadingCityName(arrowMatch[1]);
+    const destCity = extractHeadingCityName(arrowMatch[2]);
+    return {
+      originCity: originCity || previousDayCity || "",
+      dayCity: destCity || previousDayCity || "",
+      returnCity: ""
+    };
+  }
+
+  const singleCity = extractHeadingCityName(heading, previousDayCity);
+  return {
+    originCity: "",
+    dayCity: singleCity || previousDayCity || "",
+    returnCity: ""
+  };
+}
+
+function resolveLineRegionForOffset(lineText, matchIndex, dayInfo, previousDayCity) {
+  let region = dayInfo.dayCity || previousDayCity || "";
+  const lower = normalizeUnicodeSpaces(lineText);
+
+  // On transition or day-trip lines (e.g., "train from Hua Lamphong to Ayutthaya"
+  // or "to Don Mueang Airport; catch a flight to Chiang Mai"), items before the
+  // arrival marker belong to the departure city.
+  const depCity = dayInfo.originCity || (previousDayCity && previousDayCity !== region ? previousDayCity : "");
+  if (depCity && region && depCity.toLowerCase() !== region.toLowerCase()) {
+    const escapedDest = region.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const arrivalRegex = new RegExp(`(?:\\b(?:to|in|at|into|reach|arrive\\s+in|arriving\\s+in)\\b|→|->)\\s*(?:\\*\\*)?${escapedDest}\\b`, "i");
+    const arrivalMatch = arrivalRegex.exec(lower);
+    if (arrivalMatch && matchIndex < arrivalMatch.index) {
+      region = depCity;
+    }
+  }
+
+  // Handle mid-line return/transfer clauses (e.g., "Return to Bangkok by train; dinner at Sukhumvit Soi 38")
+  const transferRegex = /\b(?:return|returning|fly(?:\s+back)?|flight(?:\s+back)?|back|head\s+back|travel(?:\s+back)?)\s+to\s+\*{0,2}([A-Z][A-Za-z\s]{2,25}?)(?=\*{0,2}(?:\s+by\b|\s+for\b|\s+and\b|[;,.\n]|$))/gi;
+  let tm;
+  while ((tm = transferRegex.exec(lower)) !== null) {
+    if (matchIndex >= tm.index) {
+      const targetCity = extractHeadingCityName(tm[1]);
+      if (targetCity) {
+        region = targetCity;
+      }
+    }
+  }
+
+  return region;
+}
+
+function extractHotelRegionHint(rawDesc, sectionCity = "") {
+  const desc = normalizeUnicodeSpaces(rawDesc || "").trim();
+  const parenStart = desc.match(/^\(([^)]+)\)/);
+  if (parenStart && !isPriceOrNumericNoise(parenStart[1]) && !isGenericNoise(parenStart[1])) {
+    return parenStart[1].trim();
+  }
+  const inMatch = desc.match(/\b(?:in|near|at)\s+([A-Z][A-Za-z\s]{2,24}(?:,\s*[A-Z][A-Za-z\s]{2,24})?)(?=[,.;()\n]|$)/);
+  if (inMatch && !isPriceOrNumericNoise(inMatch[1]) && !isGenericNoise(inMatch[1])) {
+    const candidate = inMatch[1].trim();
+    const cleaned = extractHeadingCityName(candidate) || candidate;
+    if (cleaned && cleaned.length >= 3) {
+      return candidate;
+    }
+  }
+  return sectionCity || "";
+}
+
 function parseItineraryLocations(markdownText, data) {
   const text = markdownText || "";
   const locations = [];
+  const locationByKey = new Map();
   const unmapped = [];
   const seenKeys = new Set();
   const daysFound = new Set();
+
+  const registerOrEnrichLocation = (loc) => {
+    const key = loc.name.toLowerCase();
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      locations.push(loc);
+      locationByKey.set(key, loc);
+      return;
+    }
+    const existing = locationByKey.get(key);
+    if (existing) {
+      if (!existing.dayRegion && loc.dayRegion) {
+        existing.dayRegion = loc.dayRegion;
+      }
+      if (!existing.area && loc.area) {
+        existing.area = loc.area;
+      }
+      if (!existing.day && loc.day) {
+        existing.day = loc.day;
+      }
+    }
+  };
 
   // 1. Resolve destination
   let destination = "";
@@ -727,23 +1030,42 @@ function parseItineraryLocations(markdownText, data) {
 
   hotelSources.forEach((source) => {
     const lines = String(source).split("\n");
+    let sectionCity = "";
     lines.forEach((line) => {
+      const subheadingMatch = line.trim().match(/^#{2,4}\s*(.+)$/);
+      if (subheadingMatch) {
+        const headingCity = extractHeadingCityName(subheadingMatch[1]);
+        if (headingCity) sectionCity = headingCity;
+        return;
+      }
       const match = line.match(/[-*]\s*\*\*([^*]+)\*\*[:\s–—-]*(.*)/i);
       if (match) {
-        const candidate = cleanLandmarkName(match[1]);
-        if (candidate && !genericHotelPlaceholders.has(candidate.toLowerCase()) && !isGenericNoise(candidate)) {
-          const key = candidate.toLowerCase();
-          if (!seenKeys.has(key)) {
-            seenKeys.add(key);
-            locations.push({
-              id: `hotel_${locations.length}`,
-              name: candidate,
-              area: "",
-              category: "hotel",
-              day: null,
-              snippet: match[2] ? match[2].slice(0, 140) : "Recommended accommodation"
-            });
+        let rawHotelField = match[1];
+        let rawDescField = match[2] || "";
+        // Handle "- **Bangkok:** **Lub d Bangkok Siam** ..." where first bold token is a city label
+        const nestedBold = rawDescField.match(/^\s*\*\*([^*]+)\*\*[:\s–—-]*(.*)$/);
+        if (nestedBold) {
+          const prefixCity = extractHeadingCityName(rawHotelField);
+          if (prefixCity) {
+            sectionCity = prefixCity;
+            rawHotelField = nestedBold[1];
+            rawDescField = nestedBold[2] || "";
           }
+        }
+        const extracted = extractNameAndArea(rawHotelField);
+        const candidate = cleanLandmarkName(extracted.rawName);
+        if (candidate && !genericHotelPlaceholders.has(candidate.toLowerCase()) && !isGenericNoise(candidate)) {
+          const regionHint = extractHotelRegionHint(rawDescField, sectionCity);
+          const areaVal = extracted.area || regionHint;
+          registerOrEnrichLocation({
+            id: `hotel_${locations.length}`,
+            name: candidate,
+            area: areaVal,
+            dayRegion: sectionCity || "",
+            category: "hotel",
+            day: null,
+            snippet: rawDescField ? rawDescField.slice(0, 140) : "Recommended accommodation"
+          });
         }
       }
     });
@@ -754,86 +1076,99 @@ function parseItineraryLocations(markdownText, data) {
   if (tableRows.length > 0) {
     tableRows.forEach((row) => {
       daysFound.add(row.day);
-      const splitItems = splitLocationsFromActivity(row.activity, row.locationDetails);
+      const splitItems = splitLocationsFromActivity(row.activity, row.locationDetails, row.dayInfo, row.previousDayCity);
 
       splitItems.forEach((item) => {
-        const key = item.name.toLowerCase();
-        if (!seenKeys.has(key)) {
-          seenKeys.add(key);
-          const snippetText = [row.time, item.rawActivity, row.locationDetails]
-            .filter(Boolean)
-            .join(" • ")
-            .slice(0, 140);
+        const snippetText = [row.time, item.rawActivity, row.locationDetails]
+          .filter(Boolean)
+          .join(" • ")
+          .slice(0, 140);
 
-          locations.push({
-            id: `loc_${row.day}_${locations.length}`,
-            name: item.name,
-            area: item.area,
-            category: item.category,
-            day: row.day,
-            snippet: snippetText
-          });
-        }
+        registerOrEnrichLocation({
+          id: `loc_${row.day}_${locations.length}`,
+          name: item.name,
+          area: item.area,
+          dayRegion: item.dayRegion || row.dayRegion || "",
+          category: item.category,
+          day: row.day,
+          snippet: snippetText
+        });
       });
     });
   }
 
   // 4. Fallback / supplementary: Parse Day Headings and bullet points if no tables or for extra days
-  const dayRegex = /(?:^|\n)#{1,4}\s*Day\s*(\d+)[:\s–—-]*(.*?)(?=(?:\n#{1,4}\s*Day\s*\d+|\n##\s|$))/gis;
+  const dayRegex = /(?:^|\n)(#{1,4}\s*Day\s*(\d+)[:\s–—-]*([^\n]*))([\s\S]*?)(?=(?:\n#{1,4}\s*Day\s*\d+|\n##\s|$))/gi;
   let dayMatch;
+  let previousDayCity = "";
 
   while ((dayMatch = dayRegex.exec(text)) !== null) {
-    const dayNumber = parseInt(dayMatch[1], 10);
+    const fullHeading = dayMatch[1] || "";
+    const dayNumber = parseInt(dayMatch[2], 10);
     daysFound.add(dayNumber);
-    const dayContent = dayMatch[2] || "";
+    const dayInfo = parseDayHeadingRegion(fullHeading, previousDayCity);
+    const dayContent = dayMatch[4] || "";
     const lines = dayContent.split("\n");
+    let lastResolvedCity = dayInfo.dayCity || previousDayCity || "";
 
     lines.forEach((line) => {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("|")) return;
 
+      const addCandidateFromLine = (rawCandidate, offset, idPrefix) => {
+        const extracted = extractNameAndArea(rawCandidate);
+        const candidate = cleanLandmarkName(extracted.rawName);
+        if (candidate && !genericHotelPlaceholders.has(candidate.toLowerCase()) && !isGenericNoise(candidate)) {
+          const dayRegion = resolveLineRegionForOffset(trimmed, offset, dayInfo, previousDayCity);
+          if (dayRegion) {
+            lastResolvedCity = dayRegion;
+          }
+          registerOrEnrichLocation({
+            id: `${idPrefix}_${dayNumber}_${locations.length}`,
+            name: candidate,
+            area: extracted.area,
+            dayRegion: dayRegion,
+            category: classifyLocation(candidate, trimmed),
+            day: dayNumber,
+            snippet: trimmed.replace(/[-*#]/g, "").slice(0, 140)
+          });
+        }
+      };
+
       // Check bold items in bullet lines
       const boldMatches = trimmed.matchAll(/\*\*([^*]+)\*\*/g);
       for (const bm of boldMatches) {
-        const candidate = cleanLandmarkName(bm[1]);
-        if (candidate && !genericHotelPlaceholders.has(candidate.toLowerCase()) && !isGenericNoise(candidate)) {
-          const key = candidate.toLowerCase();
-          if (!seenKeys.has(key)) {
-            seenKeys.add(key);
-            locations.push({
-              id: `attr_${dayNumber}_${locations.length}`,
-              name: candidate,
-              area: "",
-              category: classifyLocation(candidate, trimmed),
-              day: dayNumber,
-              snippet: trimmed.replace(/[-*#]/g, "").slice(0, 140)
-            });
-          }
-        }
+        const idx = bm.index || 0;
+        const prefixSlice = trimmed.slice(0, idx);
+        const precedingTransit = prefixSlice.match(/\b((?:train|rail|express|ferry|boat)\s+(?:from|at))\s+$/i);
+        const candidateText = precedingTransit ? `${precedingTransit[1]} ${bm[1]}` : bm[1];
+        addCandidateFromLine(candidateText, idx, "attr");
       }
 
       // Check action verbs
       const actionMatches = trimmed.matchAll(
-        /(?:visit|explore|discover|tour|head to|walk (?:through|around)|see|stroll (?:around|through)|cross|view from|ascend|stop at|check out)\s+([A-Z0-9][A-Za-z0-9\s'’&@.-]{2,45}?)(?=(?:,\s*(?:and\s+)?|\s+and\s+|\s+for\s+|\s+to\s+|\s+in\s+|\s+from\s+|\.|\n|\(|$))/gi
+        /(?:visit|explore|discover|tour|head to|walk (?:through|around)|see|stroll (?:around|through)|cross|view from|ascend|stop at|check out|check[- ]?in(?:to|\s+at)|stay at|dine at|eat at|lunch at|dinner at|breakfast at|(?:cultural\s+)?show\s+at|arrive at|depart from)\s+([A-Z0-9][A-Za-z0-9\s'’&@.-]{2,45}?)(?=(?:,\s*(?:and\s+)?|\s+and\s+|\s+for\s+|\s+to\s+|\s+in\s+|\s+from\s+|;|\.|\n|\(|$))/gi
       );
       for (const am of actionMatches) {
-        const candidate = cleanLandmarkName(am[1]);
-        if (candidate && !genericHotelPlaceholders.has(candidate.toLowerCase()) && !isGenericNoise(candidate)) {
-          const key = candidate.toLowerCase();
-          if (!seenKeys.has(key)) {
-            seenKeys.add(key);
-            locations.push({
-              id: `attr_${dayNumber}_${locations.length}`,
-              name: candidate,
-              area: "",
-              category: classifyLocation(candidate, trimmed),
-              day: dayNumber,
-              snippet: trimmed.replace(/[-*#]/g, "").slice(0, 140)
-            });
-          }
-        }
+        addCandidateFromLine(am[1], am.index || 0, "attr");
+      }
+
+      // Check unbolded transport hub phrases (e.g., "train from Hua Lamphong", "ferry from Sathorn")
+      const transportMatches = trimmed.matchAll(
+        /\b((?:train|rail|express|ferry|boat)\s+(?:from|at)\s+[A-Z][A-Za-z0-9\s'’.-]{2,35}?)(?=(?:\s+to\s+|\s+for\s+|\s+in\s+|\s+by\s+|,|;|\.|\n|\(|$))/gi
+      );
+      for (const tm of transportMatches) {
+        addCandidateFromLine(tm[1], tm.index || 0, "attr");
       }
     });
+
+    if (dayInfo.returnCity) {
+      previousDayCity = dayInfo.returnCity;
+    } else if (lastResolvedCity) {
+      previousDayCity = lastResolvedCity;
+    } else if (dayInfo.dayCity) {
+      previousDayCity = dayInfo.dayCity;
+    }
   }
 
   return {
@@ -871,7 +1206,7 @@ function setCachedGeocode(cacheKey, data) {
 }
 
 function geocodeLocation(item, destination) {
-  const cacheKey = `${GEO_CACHE_PREFIX}${normalizeGeoKey(item.name)}__${normalizeGeoKey(item.area)}__${normalizeGeoKey(destination)}`;
+  const cacheKey = `${GEO_CACHE_PREFIX}${normalizeGeoKey(item.name)}__${normalizeGeoKey(item.area)}__${normalizeGeoKey(item.dayRegion)}__${normalizeGeoKey(destination)}`;
   const cached = getCachedGeocode(cacheKey);
   if (cached) {
     return Promise.resolve(cached);
@@ -888,21 +1223,54 @@ function geocodeLocation(item, destination) {
   });
 }
 
+function resolveRegionalDestination(dayRegion, cleanDest) {
+  const region = String(dayRegion || "").trim();
+  if (!region) return cleanDest;
+  if (!cleanDest) return region;
+
+  const destParts = cleanDest.split(",").map((p) => p.trim()).filter(Boolean);
+  const countryPart = destParts.length > 1 ? destParts[destParts.length - 1] : cleanDest;
+
+  if (cleanDest.toLowerCase() === region.toLowerCase() ||
+      cleanDest.toLowerCase().startsWith(`${region.toLowerCase()},`)) {
+    return cleanDest;
+  }
+  if (countryPart && countryPart.toLowerCase() !== region.toLowerCase()) {
+    return `${region}, ${countryPart}`;
+  }
+  return region;
+}
+
 function buildGeocodeQueries(item, dest) {
   const cleanDest = (dest && dest !== "Selected Destination") ? dest.trim() : "";
-  const hasArea = Boolean(item.area && item.area !== cleanDest && !isPriceOrNumericNoise(item.area));
+  const dayRegion = (item.dayRegion && !isPriceOrNumericNoise(item.dayRegion)) ? item.dayRegion.trim() : "";
+  const regionalDest = resolveRegionalDestination(dayRegion, cleanDest);
+  const hasArea = Boolean(
+    item.area &&
+    !isPriceOrNumericNoise(item.area) &&
+    item.area.toLowerCase() !== cleanDest.toLowerCase() &&
+    item.area.toLowerCase() !== regionalDest.toLowerCase() &&
+    item.area.toLowerCase() !== dayRegion.toLowerCase()
+  );
   const queries = [];
   const seen = new Set();
 
-  const addQuery = (namePart, areaPart = "") => {
+  const addQuery = (namePart, areaPart = "", destOverride = regionalDest) => {
     const n = String(namePart || "").trim();
     if (!n || n.length < 3 || isPriceOrNumericNoise(n)) return;
     const parts = [n];
-    if (areaPart && areaPart.toLowerCase() !== cleanDest.toLowerCase()) {
-      parts.push(areaPart);
+    const targetDest = String(destOverride || "").trim();
+    if (areaPart) {
+      const areaTokens = String(areaPart).split(",").map((p) => p.trim()).filter(Boolean);
+      for (const token of areaTokens) {
+        if (!targetDest.toLowerCase().includes(token.toLowerCase()) &&
+            !n.toLowerCase().includes(token.toLowerCase())) {
+          parts.push(token);
+        }
+      }
     }
-    if (cleanDest && !n.toLowerCase().includes(cleanDest.toLowerCase())) {
-      parts.push(cleanDest);
+    if (targetDest && !n.toLowerCase().includes(targetDest.toLowerCase())) {
+      parts.push(targetDest);
     }
     const q = parts.join(", ");
     const key = q.toLowerCase();
@@ -912,34 +1280,39 @@ function buildGeocodeQueries(item, dest) {
     }
   };
 
-  // Tier 1: Name + Area + Destination (or Name + Destination)
+  const addVariantWithRegion = (variantName) => {
+    if (!variantName || variantName.length < 3) return;
+    if (hasArea) addQuery(variantName, item.area);
+    addQuery(variantName);
+  };
+
+  // Tier 1: Name + Area + Regional Destination
   if (hasArea) {
     addQuery(item.name, item.area);
   }
-  // Tier 2: Name + Destination
+  // Tier 2: Name + Regional Destination
   addQuery(item.name);
 
-  // Tier 3: Normalized variants while preserving destination context
+  // Tier 3: Normalized variants while preserving day/city destination context
   const baseName = String(item.name || "").trim();
 
   // 3a. Strip leading descriptor prefixes (e.g., "Restaurant ...", "Hotel ...")
-  const strippedPrefix = baseName.replace(/^(?:café|cafe|club|restaurant|hotel|resort|bar|the)\s+/i, "").trim();
+  const strippedPrefix = baseName.replace(/^(?:café|cafe|club|restaurant|hotel|hostel|resort|bar|the)\s+/i, "").trim();
   if (strippedPrefix.length >= 3 && strippedPrefix.toLowerCase() !== baseName.toLowerCase()) {
-    if (hasArea) addQuery(strippedPrefix, item.area);
-    addQuery(strippedPrefix);
+    addVariantWithRegion(strippedPrefix);
   }
 
   // 3b. Try prepending "The " when omitted (e.g., "Deck by Arun Residence" -> "The Deck by Arun Residence")
   if (!/^the\s+/i.test(baseName)) {
-    addQuery(`The ${baseName}`);
+    addVariantWithRegion(`The ${baseName}`);
   }
 
   // 3c. Handle "@..." venue suffixes (e.g., "Kan Eang@Pier" -> "Kan Eang", "Kan Eang Pier")
   if (baseName.includes("@")) {
     const withoutAtSuffix = baseName.replace(/\s*@.*$/, "").trim();
     const spaceSeparated = baseName.replace(/\s*@\s*/g, " ").trim();
-    addQuery(withoutAtSuffix);
-    addQuery(spaceSeparated);
+    addVariantWithRegion(withoutAtSuffix);
+    addVariantWithRegion(spaceSeparated);
   }
 
   // 3d. Handle "<Venue> by <Parent>" names (e.g., "Deck by Arun Residence" -> "Arun Residence", "The Deck")
@@ -947,17 +1320,58 @@ function buildGeocodeQueries(item, dest) {
   if (byMatch) {
     const parentVenue = byMatch[2].trim();
     const childVenue = byMatch[1].trim();
-    addQuery(parentVenue);
-    addQuery(childVenue);
+    addVariantWithRegion(parentVenue);
+    addVariantWithRegion(childVenue);
     if (!/^the\s+/i.test(childVenue)) {
-      addQuery(`The ${childVenue}`);
+      addVariantWithRegion(`The ${childVenue}`);
     }
   }
 
-  // 3e. Strip trailing English generic type words when local name alone is indexed (e.g., "Suan Rot Fai Park" -> "Suan Rot Fai")
-  const strippedSuffix = baseName.replace(/\s+(?:park|market|garden|gardens|pier)$/i, "").trim();
+  // 3e. Singularize plural English nouns in venue names (e.g., "Patong Backpackers Hostel" -> "Patong Backpacker Hostel")
+  const singularized = baseName.replace(
+    /\b(Backpackers|Travellers|Travelers|Hostels|Hotels|Resorts|Suites|Villas|Gardens|Houses|Temples|Markets)\b/gi,
+    (word) => word.slice(0, -1)
+  );
+  if (singularized.toLowerCase() !== baseName.toLowerCase()) {
+    addVariantWithRegion(singularized);
+  }
+
+  // 3f. Strip descriptive cuisine/style modifiers before venue type nouns (e.g., "Green Tiger Vegetarian House" -> "Green Tiger House")
+  const strippedModifier = baseName.replace(
+    /\b(?:Vegetarian|Vegan|Organic|Traditional|Authentic|Boutique|Luxury|Budget|Local|Thai|Seafood|Halal|Indian|Italian|Chinese|Japanese)\s+(?=(?:House|Restaurant|Cafe|Café|Kitchen|Bistro|Eatery|Diner|Hotel|Hostel|Resort|Inn|Lodge|Guesthouse|Villa)\b)/gi,
+    ""
+  ).replace(/\s{2,}/g, " ").trim();
+  if (strippedModifier.length >= 4 && strippedModifier.toLowerCase() !== baseName.toLowerCase()) {
+    addVariantWithRegion(strippedModifier);
+  }
+
+  // 3g. Strip leading Thai temple prefix "Wat " when multi-word name remains (e.g., "Wat Phra That Doi Suthep" -> "Phra That Doi Suthep")
+  const watMatch = baseName.match(/^Wat\s+(.+\s+.+)$/i);
+  if (watMatch && watMatch[1].trim().length >= 8) {
+    addVariantWithRegion(watMatch[1].trim());
+  }
+
+  // 3h. Replace food-hall/food-court suffix with "Market" or strip trailing generic sub-venue words
+  // (e.g., "Chatuchak Food Court" -> "Chatuchak Market" / "Chatuchak", "Suan Rot Fai Park" -> "Suan Rot Fai")
+  if (/\s+(?:food\s+court|food\s+hall)$/i.test(baseName)) {
+    const asMarket = baseName.replace(/\s+(?:food\s+court|food\s+hall)$/i, " Market").trim();
+    if (asMarket.length >= 4 && asMarket.toLowerCase() !== baseName.toLowerCase()) {
+      addVariantWithRegion(asMarket);
+    }
+  }
+  const strippedSuffix = baseName.replace(
+    /\s+(?:park|market|garden|gardens|pier|food\s+court|food\s+hall|rooftop\s+bar|sky\s+bar)$/i,
+    ""
+  ).trim();
   if (strippedSuffix.length >= 4 && strippedSuffix.toLowerCase() !== baseName.toLowerCase()) {
-    addQuery(strippedSuffix);
+    addVariantWithRegion(strippedSuffix);
+  }
+
+  // 3i. Last-resort country-level fallback for major transit hubs (airports/railway stations)
+  // if a transition day assigned a different city context
+  if (dayRegion && cleanDest && regionalDest.toLowerCase() !== cleanDest.toLowerCase() &&
+      /\b(?:airport|railway\s+station|terminal)\b/i.test(baseName)) {
+    addQuery(baseName, "", cleanDest);
   }
 
   return queries;
