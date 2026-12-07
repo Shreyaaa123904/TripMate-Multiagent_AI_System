@@ -336,7 +336,7 @@ let geocodeQueue = [];
 let isGeocodingQueueRunning = false;
 let lastGeocodeTimestamp = 0;
 const memoryGeoCache = new Map();
-const GEO_CACHE_PREFIX = "tripmate_geo_v4_";
+const GEO_CACHE_PREFIX = "tripmate_geo_v5_";
 const NOMINATIM_MIN_INTERVAL_MS = 1100;
 
 function escapeHtml(str) {
@@ -349,8 +349,14 @@ function escapeHtml(str) {
     .replace(/'/g, "&#039;");
 }
 
-function normalizeGeoKey(str) {
+function stripDiacritics(str) {
   return String(str || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+}
+
+function normalizeGeoKey(str) {
+  return stripDiacritics(str)
     .toLowerCase()
     .replace(/[^a-z0-9]/g, "_")
     .replace(/_+/g, "_")
@@ -373,10 +379,15 @@ const GENERIC_LANDMARK_EXCLUSIONS = new Set([
   "activities", "transit", "accommodation", "accommodations", "transport", "transportation",
   "food", "dining", "shopping", "meals", "lunch", "dinner", "breakfast", "snacks",
   "overview", "trip summary", "estimated budget", "budget summary", "final recommendations",
-  "practical tips", "notes", "note", "tips",
+  "practical tips", "travel tips", "safety tips", "health & safety", "safety", "health",
+  "warning", "caution", "precaution", "recommendation", "recommendations", "notes", "note", "tips",
   "ruins", "walls", "staircase", "cliffs", "souvenirs", "stall", "common area",
   "pad thai", "khao soi", "roti", "boat noodles", "mango sticky rice", "satay", "seafood",
-  "airport bus", "airport shuttle", "ferris wheel", "night market", "khantoke", "khantoke dinner"
+  "airport bus", "airport shuttle", "ferris wheel", "night market", "khantoke", "khantoke dinner",
+  "ayurvedic massage", "ayurvedic foot-massage", "foot-massage", "foot massage",
+  "dolphin watching", "dolphin-watching", "dolphin-watching boat",
+  "sunset party", "goan sunset party", "beach party", "water sports",
+  "bottled water", "mosquito repellent"
 ]);
 
 function normalizeUnicodeSpaces(str) {
@@ -386,13 +397,58 @@ function normalizeUnicodeSpaces(str) {
     .replace(/[\u2018\u2019]/g, "'");
 }
 
+function isSentenceOrAdvice(text) {
+  if (!text) return true;
+  const raw = normalizeUnicodeSpaces(text).trim();
+  if (!raw) return true;
+
+  // Reject multi-sentence strings
+  if (/[.!?]\s+\S/.test(raw)) {
+    return true;
+  }
+
+  // Reject safety, health, packing, and general travel advice
+  if (/\b(?:bottled\s+water|reputable\s+eater(?:y|ies)|mosquito\s+repellent|insect\s+repellent|sunscreen|sunblock|stay\s+hydrated|dress\s+modestly|remove\s+shoes|avoid\s+(?:tap\s+water|raw\s+food|street\s+ice|isolated|scams?)|apply\s+(?:repellent|sunscreen|lotion)|carry\s+(?:cash|id|passport|water|change|umbrella|raincoat)|keep\s+(?:valuables|passport|copies)|wear\s+(?:comfortable|modest|light)|drink\s+(?:only|plenty|bottled)|use\s+(?:reputable|licensed|registered|official)|check\s+(?:weather|tides|timings)|book\s+(?:in\s+advance|early)|be\s+(?:cautious|careful|mindful|aware)|respect\s+local|emergenc(?:y|ies)|first[- ]?aid|precaution|safety\s+(?:tip|advice|note)|health\s+(?:tip|advice|note))\b/i.test(raw)) {
+    return true;
+  }
+
+  // Reject imperative sentences starting with an advice/action verb followed by a lowercase word
+  if (/^(?:drink|use|apply|avoid|wear|carry|pack|bring|keep|remember|ensure|check|make\s+sure|be\s+sure|be\s+careful|be\s+aware|don'?t|do\s+not|never|always|try\s+to|stay\s+(?:safe|hydrated))\s+\p{Ll}/u.test(raw)) {
+    return true;
+  }
+
+  const words = raw.split(/\s+/).filter(Boolean);
+  const connectorWords = new Set(["of", "at", "in", "on", "by", "to", "for", "with", "de", "da", "do", "das", "dos", "la", "le", "les", "del", "the", "and", "or", "&", "-"]);
+  const lowercaseContentWords = words.filter((w) => {
+    const cleanW = w.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, "");
+    return cleanW && /^\p{Ll}/u.test(cleanW) && !connectorWords.has(cleanW.toLowerCase());
+  });
+
+  // Reject longer phrases containing pronouns or modal advice words
+  if (words.length >= 5 && /\b(?:you|your|yours|we|our|they|their|should|must|need\s+to|ought\s+to|recommended|advisable|helpful|important|especially|particularly)\b/i.test(raw)) {
+    return true;
+  }
+
+  // Reject multi-clause sentences (comma + conjunction + multiple lowercase content words)
+  if (words.length >= 6 && raw.includes(",") && /\b(?:and|or|but|because|since|while|when|if|so|for)\b/i.test(raw) && lowercaseContentWords.length >= 3) {
+    return true;
+  }
+
+  // Reject long descriptive prose
+  if (words.length >= 9 && lowercaseContentWords.length / words.length > 0.4) {
+    return true;
+  }
+
+  return false;
+}
+
 function isNonPlaceActivityOrService(text) {
   if (!text) return true;
   const raw = normalizeUnicodeSpaces(text).trim();
   if (!raw) return true;
 
   // Reject purely lowercase phrases (e.g., "khao soi", "roti", "jet-ski", "airport bus")
-  if (!/[A-Z]/.test(raw)) {
+  if (!/\p{Lu}/u.test(raw)) {
     return true;
   }
 
@@ -419,12 +475,12 @@ function isNonPlaceActivityOrService(text) {
   }
 
   // Reject generic tour packages / excursions without a specific venue
-  if (/\b(?:half[- ]?day|full[- ]?day|day[- ]?trip|island[- ]?hopping|guided\s+tour|boat\s+tour|walking\s+tour|food\s+tour|city\s+tour|day\s+tour|tour\s+package|(?:boat|island|snorkeling|sightseeing|cultural)\s+excursion)\b/i.test(raw) || /\b(?:tour|excursion)$/i.test(raw)) {
+  if (/\b(?:half[- ]?day|full[- ]?day|day[- ]?trip|island[- ]?hopping|guided\s+tour|boat\s+tour|walking\s+tour|food\s+tour|city\s+tour|day\s+tour|spice\s+tour|tour\s+package|(?:boat|island|snorkeling|sightseeing|cultural)\s+excursion)\b/i.test(raw) || /\b(?:tour|excursion)$/i.test(raw)) {
     return true;
   }
 
-  // Reject non-place activities & generic cultural/dining experiences without a specific venue
-  if (/\b(?:jet[- ]?ski(?:s|ing)?(?:\s+(?:activity|activities|ride|rides|rental|rentals))?|parasailing|snorkeling|snorkelling|scuba\s+diving|kayaking|ziplining|water\s*sports?|banana\s+boat|paddle\s*board(?:ing)?|wakeboarding|cooking\s+class|khantoke|kantoke|cultural\s+show|dinner\s+show|dinner\s*&\s*(?:cultural\s+|dance\s+)?show|cabaret\s+show|fire\s+show|dinner\s+cruise|sunset\s+cruise|thai\s+massage|foot\s+massage|muay\s+thai\s+(?:show|match|fight|class)|night\s+vibe|street\s+performances|sunset\s+views|city\s+lights|common\s+area|street[- ]?food|food\s+stall|market\s+stall|thai\s+set\s+menu)\b/i.test(raw)) {
+  // Reject non-place activities & generic cultural/dining/wellness experiences without a specific venue
+  if (/\b(?:jet[- ]?ski(?:s|ing)?(?:\s+(?:activity|activities|ride|rides|rental|rentals))?|parasailing|snorkeling|snorkelling|scuba\s+diving|kayaking|ziplining|water[- ]?sports?|banana\s+boat|paddle[- ]?board(?:ing)?|wakeboarding|windsurfing|kite[- ]?surfing|cooking\s+class|khantoke|kantoke|cultural\s+show|dinner\s+show|dinner\s*&\s*(?:cultural\s+|dance\s+)?show|cabaret\s+show|fire\s+show|dinner\s+cruise|sunset\s+cruise|sunrise\s+cruise|(?:[a-z]+\s+)?(?:sunset|sunrise|beach|pool|full[- ]?moon|boat|yacht)\s+part(?:y|ies)|dolphin[- ]?(?:watching|spotting|sighting)(?:\s+(?:boat|cruise|tour|trip|excursion))?|(?:dolphin[- ]?watching|whale[- ]?watching|sightseeing|fishing|glass[- ]?bottom|house|shikar[ai])\s+boat(?:\s+(?:ride|trip|tour))?|(?:thai|ayurvedic|balinese|deep[- ]?tissue|swedish|head|foot|full[- ]?body)[- ]+massage|(?:ayurvedic|spa)\s+(?:foot[- ]?)?(?:massage|therapy|treatment|session|package)|yoga\s+(?:session|class)|muay\s+thai\s+(?:show|match|fight|class)|night\s+vibe|street\s+performances|sunset\s+views|city\s+lights|common\s+area|street[- ]?food|food\s+stall|market\s+stall|thai\s+set\s+menu|beach[- ]?hopping|bar[- ]?hopping|pub[- ]?crawl)\b/i.test(raw)) {
     return true;
   }
 
@@ -466,7 +522,7 @@ function isPriceOrNumericNoise(text) {
   }
 
   // Reject strings that are primarily numerical or lack meaningful alphabetic words
-  const letters = (raw.match(/[A-Za-z]/g) || []).length;
+  const letters = (raw.match(/\p{L}/gu) || []).length;
   const digits = (raw.match(/\d/g) || []).length;
   if (letters < 3) {
     return true;
@@ -487,6 +543,7 @@ function isGenericNoise(text) {
   if (low.length < 3) return true;
   if (GENERIC_LANDMARK_EXCLUSIONS.has(low)) return true;
   if (isPriceOrNumericNoise(text)) return true;
+  if (isSentenceOrAdvice(text)) return true;
   if (isNonPlaceActivityOrService(text)) return true;
 
   const genericPatterns = [
@@ -507,12 +564,20 @@ function resolvePhysicalPlacePhrase(text) {
 
   // Extract a specific venue from activity/meal/experience descriptions (e.g.,
   // "Khantoke dinner & cultural show at Old Chiang Mai Cultural Center",
-  // "Lunch at Chatuchak Food Court", "Check-in at Patong Backpackers Hostel")
+  // "Ayurvedic foot-massage at Kairali Spa", "Dolphin-watching boat from Sinquerim Pier")
   const venuePrefixMatch = out.match(
-    /^(?:khantoke\s+dinner(?:\s*&\s*(?:cultural\s+|dance\s+)?show)?|cultural\s+show|dinner\s+show|cooking\s+class|(?:jet[- ]?ski(?:s|ing)?|parasailing|snorkeling|snorkelling|kayaking)(?:\s+(?:activit(?:y|ies)|rides?|rentals?))?|lunch|dinner|breakfast|brunch|coffee|drinks|check[- ]?in|overnight(?:\s+stay)?|stay)\s+(?:at|in)\s+(.+)$/i
+    /^(?:khantoke\s+dinner(?:\s*&\s*(?:cultural\s+|dance\s+)?show)?|cultural\s+show|dinner\s+show|cooking\s+class|(?:thai|ayurvedic|balinese|deep[- ]?tissue|swedish|head|foot|full[- ]?body)[- ]+(?:foot[- ]?)?massage|ayurvedic\s+(?:foot[- ]?)?(?:massage|therapy|treatment)|spa\s+(?:session|treatment)|yoga\s+(?:session|class)|dolphin[- ]?(?:watching|spotting|sighting)(?:\s+boat(?:\s+(?:trip|tour|ride))?)?|(?:[a-z]+\s+)?(?:sunset|sunrise|beach|pool)\s+(?:party|cruise)|(?:jet[- ]?ski(?:s|ing)?|parasailing|snorkeling|snorkelling|kayaking|water\s*sports?)(?:\s+(?:activit(?:y|ies)|rides?|rentals?))?|lunch|dinner|breakfast|brunch|coffee|drinks|check[- ]?in|overnight(?:\s+stay)?|stay)\s+(?:at|in|from)\s+(.+)$/i
   );
   if (venuePrefixMatch) {
     out = venuePrefixMatch[1].trim();
+  }
+
+  // Strip leading action verbs when extracted from table cells (e.g., "Visit Calangute Beach")
+  const leadingVerbMatch = out.match(
+    /^(?:visit|explore|discover|tour|head\s+to|stroll\s+(?:around|through)|stop\s+at|relax\s+(?:at|on)|dine\s+at|eat\s+at)\s+([\p{Lu}\p{N}].+)$/iu
+  );
+  if (leadingVerbMatch && /^\p{Lu}|\p{N}/u.test(leadingVerbMatch[1])) {
+    out = leadingVerbMatch[1].trim();
   }
 
   // Extract physical station/pier/airport from transport phrases like "train from Hua Lamphong"
@@ -543,22 +608,41 @@ function resolvePhysicalPlacePhrase(text) {
   out = out.replace(/\s*\([A-Z]{3}\)?$/i, "").trim();
 
   // Resolve well-known bare airport names
-  if (/^(?:suvarnabhumi|don\s+mueang|changi|narita|haneda|heathrow|gatwick|schiphol|charles\s+de\s+gaulle)$/i.test(out)) {
+  if (/^(?:suvarnabhumi|don\s+mueang|changi|narita|haneda|heathrow|gatwick|schiphol|charles\s+de\s+gaulle|dabolim|manohar(?:\s+international)?)$/i.test(out)) {
     out = `${out} Airport`;
   }
 
-  // Normalize possessive venue references (e.g., "Chatuchak's food court" -> "Chatuchak Food Court")
+  // Normalize possessive venue references to explicit sub-venues, while preserving venue "'s" (e.g., "Britto's", "Suzie's")
   out = out.replace(/['’]s\s+(food\s+court|market|bazaar|beach|temple|park|pier|station)\b/gi, (_, noun) => {
     const titled = noun.replace(/\b\w/g, (ch) => ch.toUpperCase());
     return ` ${titled}`;
   });
-  out = out.replace(/['’]s$/i, "").trim();
 
   return out;
 }
 
-function extractNameAndArea(rawText, fallbackArea = "") {
-  let cleanName = String(rawText || "").trim();
+function extractLocalityHintFromText(rawText, allowShortWhole = true) {
+  const txt = normalizeUnicodeSpaces(rawText || "").replace(/^[-*\s]+/, "").trim();
+  if (!txt) return "";
+  if (allowShortWhole && !/[*]/.test(txt) && !isSentenceOrAdvice(txt) && !isNonPlaceActivityOrService(txt) && !isGenericNoise(txt) && !isPriceOrNumericNoise(txt)) {
+    const words = txt.split(/\s+/).filter(Boolean);
+    if (words.length <= 4) {
+      return txt;
+    }
+  }
+  const prepMatch = txt.match(/\b(?:in|near|at)\s+([\p{Lu}][\p{L}\s'-]{2,24}(?:,\s*[\p{Lu}][\p{L}\s'-]{2,24})?)(?=[,.;()\n]|$)/u);
+  if (prepMatch && !isGenericNoise(prepMatch[1]) && !isPriceOrNumericNoise(prepMatch[1])) {
+    return prepMatch[1].trim();
+  }
+  const regionMatch = txt.match(/\b(North Goa|South Goa|Betalbatim|Assagao|Baga|Calangute|Candolim|Anjuna|Vagator|Morjim|Arambol|Panaji|Panjim|Old Goa|Ponda|Colva|Cavelossim|Palolem|Agonda|Canacona)\b/i);
+  if (regionMatch) {
+    return regionMatch[1].trim();
+  }
+  return "";
+}
+
+function extractNameAndArea(rawText, fallbackArea = "", fullContext = "") {
+  let cleanName = normalizeUnicodeSpaces(rawText || "").trim();
   let area = "";
 
   const parenMatch = cleanName.match(/^(.*?)\s*\(([^)]+)\)\s*$/);
@@ -568,11 +652,118 @@ function extractNameAndArea(rawText, fallbackArea = "") {
     if (parenArea && !/^[A-Z]{3}$/.test(parenArea) && !isGenericNoise(parenArea) && !isPriceOrNumericNoise(parenArea)) {
       area = parenArea;
     }
-  } else if (fallbackArea && !isGenericNoise(fallbackArea) && !isPriceOrNumericNoise(fallbackArea)) {
-    area = String(fallbackArea).trim();
+  }
+
+  // Handle "Name - Locality" (e.g., "Martin's Corner - South Goa", "Suzie's – Assagao")
+  const dashSplit = cleanName.match(/^(.+?)\s+[-–—]\s+([^-–—]+)$/u);
+  if (dashSplit) {
+    const left = dashSplit[1].trim();
+    const right = dashSplit[2].trim();
+    const rightWords = right.split(/\s+/).filter(Boolean);
+    if (left.length >= 3 && !isPriceOrNumericNoise(left) && !isSentenceOrAdvice(left)) {
+      if (rightWords.length <= 4 && /^\p{Lu}/u.test(right) && !isGenericNoise(right) && !isPriceOrNumericNoise(right)) {
+        cleanName = left;
+        if (!area) area = right;
+      } else if (isNonPlaceActivityOrService(right) || isGenericNoise(right)) {
+        cleanName = left;
+      }
+    }
+  }
+
+  // Handle "Venue, Locality" (e.g., "Gunpowder, Assagao", "Art Resort, Palolem")
+  const commaSplit = cleanName.match(/^([^,]{3,}),\s*([\p{Lu}][\p{L}\s'’-]{2,28})$/u);
+  if (commaSplit) {
+    const left = commaSplit[1].trim();
+    const right = commaSplit[2].trim();
+    if (right.split(/\s+/).length <= 3 && !isGenericNoise(right) && !isPriceOrNumericNoise(right)) {
+      cleanName = left;
+      if (!area) area = right;
+    }
+  }
+
+  // Handle "<Venue> in/at/near <Locality>" when left side is a venue name (not a meal/activity verb)
+  const trailingLocMatch = cleanName.match(/^(.+?)\s+(?:in|at|near)\s+([\p{Lu}][\p{L}\s'’-]{2,28})$/u);
+  if (trailingLocMatch) {
+    const left = trailingLocMatch[1].trim();
+    const right = trailingLocMatch[2].trim();
+    const isPrefixActivity = /^(?:lunch|dinner|breakfast|brunch|coffee|drinks|check[- ]?in|check[- ]?out|overnight(?:\s+stay)?|stay|visit|explore|arrive|depart|train|rail|express|ferry|boat|bus|shuttle|flight|massage|ayurvedic|dolphin|sunset|party|show|tour|class|khantoke|cultural|cooking)\b/i.test(left);
+    if (!isPrefixActivity && left.length >= 3 && right.split(/\s+/).length <= 3 && !isGenericNoise(right) && !isPriceOrNumericNoise(right)) {
+      cleanName = left;
+      if (!area) area = right;
+    }
+  }
+
+  if (!area && fallbackArea) {
+    area = extractLocalityHintFromText(fallbackArea, true);
+  }
+  if (!area && fullContext && fullContext !== rawText) {
+    // Only extract a locality immediately following this venue name (e.g., "**Suzie's** in Assagao")
+    const escapedName = cleanName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const adjacentMatch = normalizeUnicodeSpaces(fullContext).match(
+      new RegExp(`(?:\\*\\*)?${escapedName}(?:\\*\\*)?\\s+(?:in|near|at|on)\\s+([\\p{Lu}][\\p{L}\\s'-]{2,24})(?=[,.;()\\n]|$)`, "u")
+    );
+    if (adjacentMatch) {
+      const candidateArea = adjacentMatch[1].trim();
+      if (candidateArea && !isGenericNoise(candidateArea) && !isPriceOrNumericNoise(candidateArea) &&
+          !cleanName.toLowerCase().includes(candidateArea.toLowerCase())) {
+        area = candidateArea;
+      }
+    }
   }
 
   return { rawName: cleanName, area: area };
+}
+
+function resolveIncompletePrepositionPhrase(text, fullContext = "") {
+  const raw = normalizeUnicodeSpaces(text).trim();
+  const ctx = normalizeUnicodeSpaces(fullContext || "");
+
+  // Handle coastal phrasing directly (e.g., "beaches of Calangute" -> "Calangute Beach")
+  const coastalMatch = raw.match(/^(?:beaches?|shores?|coast(?:line)?|sands?)\s+of\s+(.+)$/i);
+  if (coastalMatch) {
+    const place = coastalMatch[1].trim();
+    return {
+      resolved: /\bbeach\b/i.test(place) ? place : `${place} Beach`,
+      excluded: false,
+      ambiguousReason: ""
+    };
+  }
+
+  // Handle generic locality head nouns (e.g., "heart of Calangute" -> "Calangute")
+  const localityNounMatch = raw.match(/^(?:town|village|area|heart|streets?|markets?|centre|center)\s+of\s+(.+)$/i);
+  if (localityNounMatch) {
+    return { resolved: localityNounMatch[1].trim(), excluded: false, ambiguousReason: "" };
+  }
+
+  const prepMatch = raw.match(/^(of|in|at|on|from|to|for|with|by|near)\s+(.+)$/);
+  if (!prepMatch) {
+    return { resolved: raw, excluded: false, ambiguousReason: "" };
+  }
+
+  const place = prepMatch[2].trim();
+  const escapedPlace = place.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+  // Departure or relative direction (e.g. "check out of Calangute", "south of Calangute")
+  if (new RegExp(`\\b(?:check[- ]?out|checkout|depart(?:ure)?|leave|leaving|north|south|east|west)\\s+of\\s+${escapedPlace}\\b`, "i").test(ctx)) {
+    return { resolved: null, excluded: true, ambiguousReason: "" };
+  }
+
+  // Coastal phrasing ("beaches of Calangute", "shores of Calangute")
+  if (new RegExp(`\\b(?:beaches?|shores?|coast(?:line)?|sands?)\\s+of\\s+${escapedPlace}\\b`, "i").test(ctx)) {
+    const withBeach = /\bbeach\b/i.test(place) ? place : `${place} Beach`;
+    return { resolved: withBeach, excluded: false, ambiguousReason: "" };
+  }
+
+  // Explicit locality phrasing ("town of Calangute", "heart of Calangute", "streets of Calangute")
+  if (new RegExp(`\\b(?:town|village|area|heart|streets?|markets?|centre|center)\\s+of\\s+${escapedPlace}\\b`, "i").test(ctx)) {
+    return { resolved: place, excluded: false, ambiguousReason: "" };
+  }
+
+  return {
+    resolved: null,
+    excluded: false,
+    ambiguousReason: `Incomplete location phrase ("${raw}") — needs full place or venue name`
+  };
 }
 
 function cleanLandmarkName(raw) {
@@ -593,8 +784,8 @@ function cleanLandmarkName(raw) {
   if (text.length < 3) return null;
   if (isGenericNoise(text)) return null;
 
-  // Must begin with an alphanumeric character
-  if (!/^[A-Za-z0-9]/.test(text)) {
+  // Must begin with a Unicode letter or digit
+  if (!/^[\p{L}\p{N}]/u.test(text)) {
     return null;
   }
   return text;
@@ -620,18 +811,24 @@ function classifyLocation(name, activityContext = "") {
   }
 
   // 4. Attractions, beaches, forts, landmarks, transit hubs
-  if (["beach", "fort", "temple", "church", "cathedral", "falls", "island", "sanctuary", "viewpoint", "museum", "park", "caves", "lighthouse", "point", "cliff", "cape", "gate", "monument", "palace", "road", "soi", "station", "airport", "pier", "terminal"].some(k => nLow.includes(k)) || /^wat\s+/i.test(nLow)) {
+  if (["beach", "fort", "temple", "church", "cathedral", "falls", "island", "sanctuary", "viewpoint", "museum", "park", "caves", "lighthouse", "point", "cliff", "cape", "gate", "monument", "palace", "road", "soi", "station", "airport", "pier", "terminal", "plantation", "river"].some(k => nLow.includes(k)) || /^wat\s+/i.test(nLow)) {
     return "attraction";
   }
 
-  // Fallback to activity context clues
-  if (["market", "flea", "shopping"].some(k => cLow.includes(k))) {
+  // Fallback to activity context clues (scoped to the clause containing this place)
+  let localCtx = cLow;
+  if (nLow && cLow.includes(nLow)) {
+    const clauses = cLow.split(/[;|•]/);
+    const matchingClause = clauses.find((cl) => cl.includes(nLow));
+    if (matchingClause) localCtx = matchingClause;
+  }
+  if (["market", "flea", "shopping"].some(k => localCtx.includes(k))) {
     return "market";
   }
-  if (["dining", "lunch", "dinner", "food", "cuisine", "drinks", "nightlife"].some(k => cLow.includes(k))) {
+  if (["dining", "lunch", "dinner", "breakfast", "brunch", "food", "cuisine", "seafood", "drinks", "nightlife", "restaurant", "café", "cafe", "coffee", "eatery"].some(k => localCtx.includes(k))) {
     return "restaurant";
   }
-  if (["hotel", "hostel", "resort"].some(k => cLow.includes(k))) {
+  if (["hotel", "hostel", "resort", "check-in", "stay at"].some(k => localCtx.includes(k))) {
     return "hotel";
   }
 
@@ -649,7 +846,7 @@ function splitLocationsFromActivity(rawActivity, locationDetails = "", dayInfo =
   text = text.replace(/\s*(?:->|-->|⇒|&rarr;)\s*/g, " |SEP| ");
   text = text.replace(/\s*\+\s*/g, " |SEP| ");
   text = text.replace(/\s*&\s*/g, " |SEP| ");
-  text = text.replace(/([a-z0-9\)])\s+and\s+([A-Z])/g, "$1 |SEP| $2");
+  text = text.replace(/([\p{Ll}0-9\)])\s+and\s+([\p{Lu}])/gu, "$1 |SEP| $2");
 
   const rawChunks = text.split("|SEP|").map(c => c.trim()).filter(c => c.length > 0);
   const items = [];
@@ -662,9 +859,30 @@ function splitLocationsFromActivity(rawActivity, locationDetails = "", dayInfo =
       searchFrom = chunkOffset + chunk.length;
     }
 
-    const extracted = extractNameAndArea(chunk, locationDetails);
+    const extracted = extractNameAndArea(chunk, locationDetails, fullContext);
     const area = extracted.area;
-    const cleanName = cleanLandmarkName(extracted.rawName);
+    let cleanName = cleanLandmarkName(extracted.rawName);
+    if (!cleanName) {
+      return;
+    }
+
+    const prepResolved = resolveIncompletePrepositionPhrase(cleanName, fullContext);
+    if (prepResolved.excluded) {
+      return;
+    }
+    if (prepResolved.ambiguousReason) {
+      items.push({
+        name: cleanName,
+        area: area,
+        dayRegion: "",
+        category: "attraction",
+        rawActivity: rawActivity,
+        locationDetails: locationDetails,
+        unmappedReason: prepResolved.ambiguousReason
+      });
+      return;
+    }
+    cleanName = cleanLandmarkName(prepResolved.resolved);
     if (!cleanName || isGenericNoise(cleanName)) {
       return;
     }
@@ -804,14 +1022,32 @@ function parseMarkdownTables(text) {
 }
 
 function normalizeDestination(rawDest) {
-  let dest = String(rawDest || "").trim();
+  let dest = normalizeUnicodeSpaces(rawDest || "").trim();
   if (!dest) return "Selected Destination";
 
   dest = dest.replace(/\([^)]*\)/g, "").trim();
+  dest = dest
+    .replace(/\b\d+\s*[-–—]?\s*days?\b/gi, "")
+    .replace(/\b(?:itinerary|travel\s+plan|trip\s+plan|trip|vacation|holiday|tour|getaway)\b/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/^[-–—:,\s]+|[-–—:,\s]+$/g, "")
+    .trim();
 
-  // If destination mentions Goa without country, append India
-  if (/goa/i.test(dest) && !/india/i.test(dest)) {
-    return `${dest}, Goa, India`;
+  if (!dest) return "Selected Destination";
+
+  // If destination mentions Goa without country, normalize cleanly to "Goa, India" (avoiding "Goa, Goa, India")
+  if (/\bgoa\b/i.test(dest)) {
+    const cleanedGoa = dest
+      .replace(/\b(?:north|south|east|west|central)\s*(?:&|and)?\s*(?:(?:north|south|east|west|central)\s+)?goa\b/gi, "Goa")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+    if (/^goa$/i.test(cleanedGoa)) {
+      return "Goa, India";
+    }
+    if (!/\bindia\b/i.test(cleanedGoa)) {
+      return /\bgoa\s*$/i.test(cleanedGoa) ? `${cleanedGoa}, India` : `${cleanedGoa}, Goa, India`;
+    }
+    return cleanedGoa;
   }
   // If destination mentions a city without country
   if (/tokyo|osaka|kyoto/i.test(dest) && !/japan/i.test(dest)) {
@@ -856,15 +1092,22 @@ function extractHeadingCityName(segment, preferredCity = "") {
     "excursion", "excursions", "outing", "getaway", "journey", "weekend", "visit", "visiting",
     "discovering", "exploring", "spending", "relaxing", "shopping", "dining",
     "arriving", "departing", "checking", "getting", "around", "hopping", "relax",
-    "airport", "station", "pier", "terminal"
+    "airport", "station", "pier", "terminal",
+    "spice", "plantation", "plantations", "portuguese", "indo-portuguese", "latin", "quarter",
+    "sunset", "sunrise", "dolphin", "watching", "party", "parties", "vibrant", "serene",
+    "serenity", "chill", "vibes", "shack", "shacks", "flea", "wellness", "ayurvedic",
+    "ayurveda", "massage", "cafes", "cafés", "cafe", "café", "eateries", "drive",
+    "fun", "bliss", "paradise", "tropical", "sun", "sand", "sea", "ocean", "river",
+    "cruise", "cruises", "water", "sports", "fort", "forts", "church", "churches",
+    "charm", "backwaters", "coast", "coastline", "unwind", "unwinding", "vibe"
   ]);
 
   const parts = cleaned.split(/[–—\-:|,&/]+/).map((p) => p.trim()).filter(Boolean);
   const candidates = [];
   for (const part of parts) {
     const words = part.split(/\s+/).filter((w) => {
-      const low = w.toLowerCase().replace(/[^a-z-]/g, "");
-      return low && !stopWords.has(low) && /^[A-Z]/.test(w);
+      const low = stripDiacritics(w).toLowerCase().replace(/[^a-z-]/g, "");
+      return low && !stopWords.has(low) && /^\p{Lu}/u.test(w);
     });
     if (words.length > 0) {
       candidates.push(words.slice(0, 3).join(" ").trim());
@@ -875,7 +1118,7 @@ function extractHeadingCityName(segment, preferredCity = "") {
     const prefMatch = candidates.find((c) => c.toLowerCase() === preferredCity.toLowerCase());
     if (prefMatch) return prefMatch;
   }
-  const hubCityRegex = /^(?:Bangkok|Chiang Mai|Phuket|Ayutthaya|Krabi|Pattaya|Koh Samui|Chiang Rai|Sukhothai|Kanchanaburi|Hua Hin|Tokyo|Kyoto|Osaka|Paris|Dubai|Goa|Singapore|London|New York)$/i;
+  const hubCityRegex = /^(?:Bangkok|Chiang Mai|Phuket|Ayutthaya|Krabi|Pattaya|Koh Samui|Chiang Rai|Sukhothai|Kanchanaburi|Hua Hin|Tokyo|Kyoto|Osaka|Paris|Dubai|Goa|Panaji|Panjim|Calangute|Baga|Anjuna|Candolim|Colva|Palolem|Ponda|Singapore|London|New York)$/i;
   const hubMatch = candidates.find((c) => hubCityRegex.test(c));
   if (hubMatch) return hubMatch;
   return candidates[0];
@@ -935,10 +1178,10 @@ function resolveLineRegionForOffset(lineText, matchIndex, dayInfo, previousDayCi
   }
 
   // Handle mid-line return/transfer clauses (e.g., "Return to Bangkok by train; dinner at Sukhumvit Soi 38")
-  const transferRegex = /\b(?:return|returning|fly(?:\s+back)?|flight(?:\s+back)?|back|head\s+back|travel(?:\s+back)?)\s+to\s+\*{0,2}([A-Z][A-Za-z\s]{2,25}?)(?=\*{0,2}(?:\s+by\b|\s+for\b|\s+and\b|[;,.\n]|$))/gi;
+  const transferRegex = /\b(?:return|returning|fly(?:\s+back)?|flight(?:\s+back)?|back|head\s+back|travel(?:\s+back)?)\s+to\s+\*{0,2}([\p{Lu}][\p{L}\s]{2,25}?)(?=\*{0,2}(?:\s+by\b|\s+for\b|\s+and\b|[;,.\n]|$))/giu;
   let tm;
   while ((tm = transferRegex.exec(lower)) !== null) {
-    if (matchIndex >= tm.index) {
+    if (matchIndex >= tm.index && /^\p{Lu}/u.test(tm[1])) {
       const targetCity = extractHeadingCityName(tm[1]);
       if (targetCity) {
         region = targetCity;
@@ -955,7 +1198,7 @@ function extractHotelRegionHint(rawDesc, sectionCity = "") {
   if (parenStart && !isPriceOrNumericNoise(parenStart[1]) && !isGenericNoise(parenStart[1])) {
     return parenStart[1].trim();
   }
-  const inMatch = desc.match(/\b(?:in|near|at)\s+([A-Z][A-Za-z\s]{2,24}(?:,\s*[A-Z][A-Za-z\s]{2,24})?)(?=[,.;()\n]|$)/);
+  const inMatch = desc.match(/\b(?:in|near|at)\s+([\p{Lu}][\p{L}\s'-]{2,24}(?:,\s*[\p{Lu}][\p{L}\s'-]{2,24})?)(?=[,.;()\n]|$)/u);
   if (inMatch && !isPriceOrNumericNoise(inMatch[1]) && !isGenericNoise(inMatch[1])) {
     const candidate = inMatch[1].trim();
     const cleaned = extractHeadingCityName(candidate) || candidate;
@@ -972,6 +1215,7 @@ function parseItineraryLocations(markdownText, data) {
   const locationByKey = new Map();
   const unmapped = [];
   const seenKeys = new Set();
+  const seenUnmappedKeys = new Set();
   const daysFound = new Set();
 
   const registerOrEnrichLocation = (loc) => {
@@ -996,6 +1240,14 @@ function parseItineraryLocations(markdownText, data) {
     }
   };
 
+  const registerUnmapped = (entry) => {
+    const key = `${entry.day || ""}_${String(entry.name || "").toLowerCase()}`;
+    if (!seenUnmappedKeys.has(key)) {
+      seenUnmappedKeys.add(key);
+      unmapped.push(entry);
+    }
+  };
+
   // 1. Resolve destination
   let destination = "";
   if (data && data.trip_constraints && data.trip_constraints.destination) {
@@ -1005,9 +1257,20 @@ function parseItineraryLocations(markdownText, data) {
     destination = d.city || d.country || d.raw_text || "";
   }
   if (!destination) {
-    const titleMatch = text.match(/#\s*(?:Comprehensive Travel Plan|Draft Itinerary):\s*([^\n\r]+)/i);
+    const summaryDestMatch = text.match(/[-*]\s*\*\*Destination:\*\*\s*([^\n\r]+)/i);
+    if (summaryDestMatch) {
+      destination = summaryDestMatch[1];
+    }
+  }
+  if (!destination) {
+    const titleMatch = text.match(/#\s*(?:Comprehensive Travel Plan|Draft Itinerary|Travel Plan|Itinerary):\s*([^\n\r]+)/i);
     if (titleMatch) {
       destination = titleMatch[1];
+    } else {
+      const h1Match = text.match(/^#\s+([^\n\r]+)/m);
+      if (h1Match) {
+        destination = h1Match[1];
+      }
     }
   }
   destination = normalizeDestination(destination);
@@ -1079,6 +1342,15 @@ function parseItineraryLocations(markdownText, data) {
       const splitItems = splitLocationsFromActivity(row.activity, row.locationDetails, row.dayInfo, row.previousDayCity);
 
       splitItems.forEach((item) => {
+        if (item.unmappedReason) {
+          registerUnmapped({
+            name: item.name,
+            day: row.day,
+            type: item.category || "attraction",
+            reason: item.unmappedReason
+          });
+          return;
+        }
         const snippetText = [row.time, item.rawActivity, row.locationDetails]
           .filter(Boolean)
           .join(" • ")
@@ -1098,28 +1370,45 @@ function parseItineraryLocations(markdownText, data) {
   }
 
   // 4. Fallback / supplementary: Parse Day Headings and bullet points if no tables or for extra days
-  const dayRegex = /(?:^|\n)(#{1,4}\s*Day\s*(\d+)[:\s–—-]*([^\n]*))([\s\S]*?)(?=(?:\n#{1,4}\s*Day\s*\d+|\n##\s|$))/gi;
+  const dayRegex = /(?:^|\n)(#{1,4}\s*Day\s*(\d+)[:\s–—-]*([^\n]*))([\s\S]*?)(?=(?:\n#{1,4}\s*Day\s*\d+|\n##\s|\n###\s+(?:Practical|Safety|Health|Travel\s+Tips|Packing|Budget|Summary|Notes|Final\s+Recommendations|Tips)\b|$))/gi;
   let dayMatch;
   let previousDayCity = "";
+  const isSingleRegionDest = Boolean(destination && destination !== "Selected Destination" && (destination.includes(",") || /\bgoa\b/i.test(destination)));
 
   while ((dayMatch = dayRegex.exec(text)) !== null) {
     const fullHeading = dayMatch[1] || "";
     const dayNumber = parseInt(dayMatch[2], 10);
     daysFound.add(dayNumber);
-    const dayInfo = parseDayHeadingRegion(fullHeading, previousDayCity);
+    const dayBaselineCity = isSingleRegionDest ? "" : previousDayCity;
+    const dayInfo = parseDayHeadingRegion(fullHeading, dayBaselineCity);
     const dayContent = dayMatch[4] || "";
     const lines = dayContent.split("\n");
-    let lastResolvedCity = dayInfo.dayCity || previousDayCity || "";
+    let lastResolvedCity = dayInfo.dayCity || dayBaselineCity || "";
 
     lines.forEach((line) => {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("|")) return;
 
       const addCandidateFromLine = (rawCandidate, offset, idPrefix) => {
-        const extracted = extractNameAndArea(rawCandidate);
-        const candidate = cleanLandmarkName(extracted.rawName);
+        const extracted = extractNameAndArea(rawCandidate, "", trimmed);
+        let candidate = cleanLandmarkName(extracted.rawName);
+        if (!candidate) return;
+
+        const prepResolved = resolveIncompletePrepositionPhrase(candidate, trimmed);
+        if (prepResolved.excluded) return;
+        if (prepResolved.ambiguousReason) {
+          registerUnmapped({
+            name: candidate,
+            day: dayNumber,
+            type: "attraction",
+            reason: prepResolved.ambiguousReason
+          });
+          return;
+        }
+        candidate = cleanLandmarkName(prepResolved.resolved);
+
         if (candidate && !genericHotelPlaceholders.has(candidate.toLowerCase()) && !isGenericNoise(candidate)) {
-          const dayRegion = resolveLineRegionForOffset(trimmed, offset, dayInfo, previousDayCity);
+          const dayRegion = resolveLineRegionForOffset(trimmed, offset, dayInfo, dayBaselineCity);
           if (dayRegion) {
             lastResolvedCity = dayRegion;
           }
@@ -1135,30 +1424,39 @@ function parseItineraryLocations(markdownText, data) {
         }
       };
 
-      // Check bold items in bullet lines
+      // Check bold items in bullet lines (skipping bullet category labels like "- **Safety:** ...")
       const boldMatches = trimmed.matchAll(/\*\*([^*]+)\*\*/g);
       for (const bm of boldMatches) {
         const idx = bm.index || 0;
+        const inner = bm[1].trim();
+        if (/:$/.test(inner) && /^[-*]\s*\*\*/.test(trimmed.slice(0, idx + 2))) {
+          continue;
+        }
         const prefixSlice = trimmed.slice(0, idx);
         const precedingTransit = prefixSlice.match(/\b((?:train|rail|express|ferry|boat)\s+(?:from|at))\s+$/i);
-        const candidateText = precedingTransit ? `${precedingTransit[1]} ${bm[1]}` : bm[1];
+        const candidateText = precedingTransit ? `${precedingTransit[1]} ${inner}` : inner;
         addCandidateFromLine(candidateText, idx, "attr");
       }
 
-      // Check action verbs
+      // Check action verbs (require capitalized place start or "a/an/the + Capitalized" so lowercase phrases like "check out of Calangute" are not captured)
       const actionMatches = trimmed.matchAll(
-        /(?:visit|explore|discover|tour|head to|walk (?:through|around)|see|stroll (?:around|through)|cross|view from|ascend|stop at|check out|check[- ]?in(?:to|\s+at)|stay at|dine at|eat at|lunch at|dinner at|breakfast at|(?:cultural\s+)?show\s+at|arrive at|depart from)\s+([A-Z0-9][A-Za-z0-9\s'’&@.-]{2,45}?)(?=(?:,\s*(?:and\s+)?|\s+and\s+|\s+for\s+|\s+to\s+|\s+in\s+|\s+from\s+|;|\.|\n|\(|$))/gi
+        /(?:visit|explore|discover|tour|head to|walk (?:through|around)|see|stroll (?:around|through)|cross|view from|ascend|stop at|check out|check[- ]?in(?:to|\s+at)|stay at|dine at|eat at|lunch at|dinner at|breakfast at|brunch at|coffee at|drinks at|party at|relax at|shop at|(?:cultural\s+)?show\s+at|arrive at|depart from)\s+([\p{L}0-9][\p{L}0-9\s'’&@.-]{2,55}?)(?=(?:,\s*(?:and\s+)?|\s+and\s+|\s+for\s+|\s+to\s+|\s+in\s+|\s+from\s+|;|\.|\n|\(|$))/giu
       );
       for (const am of actionMatches) {
-        addCandidateFromLine(am[1], am.index || 0, "attr");
+        const captured = am[1].trim();
+        if (/^(?:(?:a|an|the)\s+)?[\p{Lu}\p{N}]/u.test(captured)) {
+          addCandidateFromLine(captured, am.index || 0, "attr");
+        }
       }
 
       // Check unbolded transport hub phrases (e.g., "train from Hua Lamphong", "ferry from Sathorn")
       const transportMatches = trimmed.matchAll(
-        /\b((?:train|rail|express|ferry|boat)\s+(?:from|at)\s+[A-Z][A-Za-z0-9\s'’.-]{2,35}?)(?=(?:\s+to\s+|\s+for\s+|\s+in\s+|\s+by\s+|,|;|\.|\n|\(|$))/gi
+        /\b((?:train|rail|express|ferry|boat)\s+(?:from|at)\s+([\p{Lu}][\p{L}0-9\s'’.-]{2,35}?))(?=(?:\s+to\s+|\s+for\s+|\s+in\s+|\s+by\s+|,|;|\.|\n|\(|$))/giu
       );
       for (const tm of transportMatches) {
-        addCandidateFromLine(tm[1], tm.index || 0, "attr");
+        if (/^\p{Lu}/u.test(tm[2])) {
+          addCandidateFromLine(tm[1], tm.index || 0, "attr");
+        }
       }
     });
 
@@ -1235,6 +1533,10 @@ function resolveRegionalDestination(dayRegion, cleanDest) {
       cleanDest.toLowerCase().startsWith(`${region.toLowerCase()},`)) {
     return cleanDest;
   }
+  // For state/region destinations like "Goa, India", preserve the state ("<Locality>, Goa, India")
+  if (/\bgoa\b/i.test(cleanDest) && !/\bgoa\b/i.test(region)) {
+    return `${region}, ${cleanDest}`;
+  }
   if (countryPart && countryPart.toLowerCase() !== region.toLowerCase()) {
     return `${region}, ${countryPart}`;
   }
@@ -1284,30 +1586,93 @@ function buildGeocodeQueries(item, dest) {
     if (!variantName || variantName.length < 3) return;
     if (hasArea) addQuery(variantName, item.area);
     addQuery(variantName);
+    if (cleanDest && regionalDest.toLowerCase() !== cleanDest.toLowerCase()) {
+      if (hasArea) addQuery(variantName, item.area, cleanDest);
+      addQuery(variantName, "", cleanDest);
+    }
   };
 
-  // Tier 1: Name + Area + Regional Destination
+  const baseName = String(item.name || "").trim();
+  const isSingleWordRestaurant = item.category === "restaurant" && !/\s/.test(baseName) && !/['’]s$/i.test(baseName);
+
+  // Tier 1: Name + Area + Regional Destination (and cleanDest fallback)
   if (hasArea) {
     addQuery(item.name, item.area);
+    if (cleanDest && regionalDest.toLowerCase() !== cleanDest.toLowerCase()) {
+      addQuery(item.name, item.area, cleanDest);
+    }
   }
-  // Tier 2: Name + Regional Destination
+  // For single-word restaurant/shack names like "Britto", try possessive/restaurant form before bare word to avoid matching unrelated apartments
+  if (isSingleWordRestaurant) {
+    addVariantWithRegion(`${baseName}'s`);
+  }
+  // Tier 2: Name + Regional Destination (and cleanDest fallback when dayRegion is a sub-locality)
   addQuery(item.name);
-
-  // Tier 3: Normalized variants while preserving day/city destination context
-  const baseName = String(item.name || "").trim();
-
-  // 3a. Strip leading descriptor prefixes (e.g., "Restaurant ...", "Hotel ...")
-  const strippedPrefix = baseName.replace(/^(?:café|cafe|club|restaurant|hotel|hostel|resort|bar|the)\s+/i, "").trim();
-  if (strippedPrefix.length >= 3 && strippedPrefix.toLowerCase() !== baseName.toLowerCase()) {
-    addVariantWithRegion(strippedPrefix);
+  if (cleanDest && regionalDest.toLowerCase() !== cleanDest.toLowerCase()) {
+    addQuery(item.name, "", cleanDest);
   }
 
-  // 3b. Try prepending "The " when omitted (e.g., "Deck by Arun Residence" -> "The Deck by Arun Residence")
+  // Tier 3: Normalized variants while preserving accents first and day/city destination context
+  // 3a. Diacritic-folded fallback (e.g., "Café Mambo" -> "Cafe Mambo") while keeping display name accented
+  const foldedName = stripDiacritics(baseName).trim();
+  if (foldedName !== baseName) {
+    addVariantWithRegion(foldedName);
+  }
+
+  // 3b. Strip leading descriptor prefixes (e.g., "Café Mambo" -> "Mambo", "Club Mambo", "Mambo's")
+  const prefixMatch = baseName.match(/^(café|cafe|club|restaurant|hotel|hostel|resort|bar|the)\s+(.+)$/i);
+  if (prefixMatch && prefixMatch[2].trim().length >= 3) {
+    const prefixWord = prefixMatch[1].toLowerCase();
+    const rest = prefixMatch[2].trim();
+    if (prefixWord === "café" || prefixWord === "cafe") {
+      addVariantWithRegion(`Club ${rest}`);
+      if (!/['’]s$/i.test(rest)) {
+        addVariantWithRegion(`${rest}'s`);
+      }
+    }
+    addVariantWithRegion(rest);
+    const foldedRest = stripDiacritics(rest);
+    if (foldedRest !== rest) {
+      addVariantWithRegion(foldedRest);
+    }
+  }
+
+  // 3c. Handle trailing Café/Cafe inversion (e.g., "Ritz Café" -> "Cafe Ritz")
+  const trailingCafeMatch = baseName.match(/^(.+?)\s+(café|cafe)$/i);
+  if (trailingCafeMatch && trailingCafeMatch[1].trim().length >= 3) {
+    addVariantWithRegion(`Cafe ${trailingCafeMatch[1].trim()}`);
+  }
+
+  // 3d. Handle "<Descriptor> of <Place>" (e.g., "Latin Quarter of Fontainhas" -> "Fontainhas")
+  const quarterOfMatch = baseName.match(
+    /^(?:latin\s+quarter|heritage\s+quarter|old\s+quarter|historic\s+quarter|quarter|heart|streets?|shores?|beaches?|area|district|town|village|suburb)\s+of\s+(.+)$/i
+  );
+  if (quarterOfMatch && quarterOfMatch[1].trim().length >= 3) {
+    addVariantWithRegion(quarterOfMatch[1].trim());
+  }
+
+  // 3e. Handle Spice Plantation / Farm synonyms (e.g., "Sahakari Spice Plantation" -> "Sahakari Spice Farms" / "Sahakari Spice")
+  if (/\bplantation$/i.test(baseName)) {
+    addVariantWithRegion(baseName.replace(/\bplantation$/i, "Farms").trim());
+    addVariantWithRegion(baseName.replace(/\bplantation$/i, "Farm").trim());
+    const withoutPlantation = baseName.replace(/\s+plantation$/i, "").trim();
+    if (withoutPlantation.split(/\s+/).length >= 2) {
+      addVariantWithRegion(withoutPlantation);
+    }
+  }
+
+  // 3f. Apostrophe variants (e.g., "Martin's Corner" -> "Martins Corner", "Britto's" -> "Brittos")
+  if (/['’]s\b/i.test(baseName)) {
+    const noApostrophe = baseName.replace(/['’]s\b/gi, "s");
+    addVariantWithRegion(noApostrophe);
+  }
+
+  // 3g. Try prepending "The " when omitted (e.g., "Deck by Arun Residence" -> "The Deck by Arun Residence")
   if (!/^the\s+/i.test(baseName)) {
     addVariantWithRegion(`The ${baseName}`);
   }
 
-  // 3c. Handle "@..." venue suffixes (e.g., "Kan Eang@Pier" -> "Kan Eang", "Kan Eang Pier")
+  // 3h. Handle "@..." venue suffixes (e.g., "Kan Eang@Pier" -> "Kan Eang", "Kan Eang Pier")
   if (baseName.includes("@")) {
     const withoutAtSuffix = baseName.replace(/\s*@.*$/, "").trim();
     const spaceSeparated = baseName.replace(/\s*@\s*/g, " ").trim();
@@ -1315,7 +1680,7 @@ function buildGeocodeQueries(item, dest) {
     addVariantWithRegion(spaceSeparated);
   }
 
-  // 3d. Handle "<Venue> by <Parent>" names (e.g., "Deck by Arun Residence" -> "Arun Residence", "The Deck")
+  // 3i. Handle "<Venue> by <Parent>" names (e.g., "Deck by Arun Residence" -> "Arun Residence", "The Deck")
   const byMatch = baseName.match(/^(.+?)\s+by\s+(.+)$/i);
   if (byMatch) {
     const parentVenue = byMatch[2].trim();
@@ -1327,7 +1692,7 @@ function buildGeocodeQueries(item, dest) {
     }
   }
 
-  // 3e. Singularize plural English nouns in venue names (e.g., "Patong Backpackers Hostel" -> "Patong Backpacker Hostel")
+  // 3j. Singularize plural English nouns in venue names (e.g., "Patong Backpackers Hostel" -> "Patong Backpacker Hostel")
   const singularized = baseName.replace(
     /\b(Backpackers|Travellers|Travelers|Hostels|Hotels|Resorts|Suites|Villas|Gardens|Houses|Temples|Markets)\b/gi,
     (word) => word.slice(0, -1)
@@ -1336,7 +1701,7 @@ function buildGeocodeQueries(item, dest) {
     addVariantWithRegion(singularized);
   }
 
-  // 3f. Strip descriptive cuisine/style modifiers before venue type nouns (e.g., "Green Tiger Vegetarian House" -> "Green Tiger House")
+  // 3k. Strip descriptive cuisine/style modifiers before venue type nouns (e.g., "Green Tiger Vegetarian House" -> "Green Tiger House")
   const strippedModifier = baseName.replace(
     /\b(?:Vegetarian|Vegan|Organic|Traditional|Authentic|Boutique|Luxury|Budget|Local|Thai|Seafood|Halal|Indian|Italian|Chinese|Japanese)\s+(?=(?:House|Restaurant|Cafe|Café|Kitchen|Bistro|Eatery|Diner|Hotel|Hostel|Resort|Inn|Lodge|Guesthouse|Villa)\b)/gi,
     ""
@@ -1345,13 +1710,13 @@ function buildGeocodeQueries(item, dest) {
     addVariantWithRegion(strippedModifier);
   }
 
-  // 3g. Strip leading Thai temple prefix "Wat " when multi-word name remains (e.g., "Wat Phra That Doi Suthep" -> "Phra That Doi Suthep")
+  // 3l. Strip leading Thai temple prefix "Wat " when multi-word name remains (e.g., "Wat Phra That Doi Suthep" -> "Phra That Doi Suthep")
   const watMatch = baseName.match(/^Wat\s+(.+\s+.+)$/i);
   if (watMatch && watMatch[1].trim().length >= 8) {
     addVariantWithRegion(watMatch[1].trim());
   }
 
-  // 3h. Replace food-hall/food-court suffix with "Market" or strip trailing generic sub-venue words
+  // 3m. Replace food-hall/food-court suffix with "Market" or strip trailing generic sub-venue words
   // (e.g., "Chatuchak Food Court" -> "Chatuchak Market" / "Chatuchak", "Suan Rot Fai Park" -> "Suan Rot Fai")
   if (/\s+(?:food\s+court|food\s+hall)$/i.test(baseName)) {
     const asMarket = baseName.replace(/\s+(?:food\s+court|food\s+hall)$/i, " Market").trim();
@@ -1367,18 +1732,11 @@ function buildGeocodeQueries(item, dest) {
     addVariantWithRegion(strippedSuffix);
   }
 
-  // 3i. Last-resort country-level fallback for major transit hubs (airports/railway stations)
-  // if a transition day assigned a different city context
-  if (dayRegion && cleanDest && regionalDest.toLowerCase() !== cleanDest.toLowerCase() &&
-      /\b(?:airport|railway\s+station|terminal)\b/i.test(baseName)) {
-    addQuery(baseName, "", cleanDest);
-  }
-
   return queries;
 }
 
 async function fetchNominatimQuery(query) {
-  const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=json&limit=1`;
+  const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=json&limit=3`;
   const attempt = async () => {
     const response = await fetch(url, {
       headers: { "Accept": "application/json" }
@@ -1404,6 +1762,36 @@ async function fetchNominatimQuery(query) {
   return res.data;
 }
 
+function pickBestNominatimResult(results, item, dest) {
+  if (!Array.isArray(results) || results.length === 0) return null;
+  const destLow = String(dest || "").toLowerCase();
+  const isGoaDest = /\bgoa\b/.test(destLow);
+
+  const filtered = results.filter((r) => {
+    if (isGoaDest) {
+      const disp = String(r.display_name || "").toLowerCase();
+      if (!disp.includes("goa")) return false;
+    }
+    return true;
+  });
+
+  if (filtered.length === 0) return null;
+
+  if (item.category === "restaurant") {
+    const foodMatch = filtered.find((r) =>
+      ["restaurant", "cafe", "bar", "pub", "fast_food", "food_court", "nightclub", "Night_Club"].includes(r.type) ||
+      r.class === "amenity" || r.class === "club"
+    );
+    if (foodMatch) return foodMatch;
+    // Avoid mistaking residential apartment buildings for a dining venue if more queries remain
+    const nonApartment = filtered.find((r) => r.type !== "apartments" && r.type !== "residential");
+    if (!nonApartment) return null;
+    return nonApartment;
+  }
+
+  return filtered[0];
+}
+
 async function triggerGeocodeQueue() {
   if (isGeocodingQueueRunning) return;
   isGeocodingQueueRunning = true;
@@ -1415,7 +1803,7 @@ async function triggerGeocodeQueue() {
 
     try {
       const queries = buildGeocodeQueries(item, dest);
-      let results = [];
+      let topResult = null;
 
       for (let idx = 0; idx < queries.length; idx++) {
         const now = Date.now();
@@ -1424,14 +1812,14 @@ async function triggerGeocodeQueue() {
           await new Promise((r) => setTimeout(r, NOMINATIM_MIN_INTERVAL_MS - elapsed));
         }
         lastGeocodeTimestamp = Date.now();
-        results = await fetchNominatimQuery(queries[idx]);
-        if (Array.isArray(results) && results.length > 0) {
+        const results = await fetchNominatimQuery(queries[idx]);
+        topResult = pickBestNominatimResult(results, item, dest);
+        if (topResult) {
           break;
         }
       }
 
-      if (Array.isArray(results) && results.length > 0) {
-        const topResult = results[0];
+      if (topResult) {
         const resData = {
           found: true,
           lat: parseFloat(topResult.lat),
@@ -1441,9 +1829,13 @@ async function triggerGeocodeQueue() {
         setCachedGeocode(task.cacheKey, resData);
         task.resolve(resData);
       } else {
+        const isShortSingleWord = !/\s/.test(String(item.name || "").trim());
+        const reasonText = isShortSingleWord
+          ? `Ambiguous or unmapped venue ("${item.name}") — exact coordinates not found on OpenStreetMap${item.area ? ` in ${item.area}` : ""}`
+          : "Coordinates not found on OpenStreetMap";
         const notFoundData = {
           found: false,
-          reason: "Coordinates not found on OpenStreetMap"
+          reason: reasonText
         };
         setCachedGeocode(task.cacheKey, notFoundData);
         task.resolve(notFoundData);
