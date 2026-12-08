@@ -1,20 +1,17 @@
+import os
 from pathlib import Path
 import traceback
 
 import uvicorn
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
 from backend import run_travel_agent, resume_travel_agent
-
-# This is kept from the original project to allow the existing synchronous
-# agent functions to call async MCP helpers inside FastAPI.
-import nest_asyncio
-
-nest_asyncio.apply()
+from trips_router import auth_router, trips_router
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -26,6 +23,20 @@ app = FastAPI(
     ),
     version="2.0.0",
 )
+
+_raw_cors = os.getenv("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
+_cors_origins = [origin.strip() for origin in _raw_cors.split(",") if origin.strip()]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(auth_router)
+app.include_router(trips_router)
 
 app.mount(
     "/static",
@@ -57,7 +68,7 @@ async def home(request: Request):
 
 
 @app.post("/api/travel")
-async def travel_planner(request_data: TravelRequest):
+def travel_planner(request_data: TravelRequest):
     try:
         user_message = request_data.message.strip()
 
@@ -96,7 +107,7 @@ async def travel_planner(request_data: TravelRequest):
 
 
 @app.post("/api/travel/approve")
-async def approve_travel_plan(request_data: ApprovalRequest):
+def approve_travel_plan(request_data: ApprovalRequest):
     try:
         if not request_data.approved and not request_data.feedback.strip():
             return JSONResponse(
